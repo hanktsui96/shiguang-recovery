@@ -1,0 +1,452 @@
+import Foundation
+import Darwin
+
+struct RecoveryError: LocalizedError {
+    let message: String
+    init(_ message: String) { self.message = message }
+    var errorDescription: String? { message }
+}
+
+struct CommandResult {
+    var status: Int32
+    var data: Data
+    var text: String { String(decoding: data, as: UTF8.self) }
+}
+
+enum Commands {
+    static func run(_ executable: String, _ arguments: [String]) throws -> CommandResult {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = pipe
+        process.standardInput = FileHandle.nullDevice
+        try process.run()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        return CommandResult(status: process.terminationStatus, data: data)
+    }
+
+    static func plist(_ arguments: [String]) throws -> [String: Any] {
+        let result = try run("/usr/sbin/diskutil", arguments)
+        guard result.status == 0,
+              let plist = try PropertyListSerialization.propertyList(from: result.data, format: nil) as? [String: Any]
+        else { throw RecoveryError("無法讀取磁碟資料：\(result.text.prefix(300))") }
+        return plist
+    }
+}
+
+struct DiskVolume: Codable, Hashable {
+    var device: String
+    var name: String
+    var mountPoint: String?
+    var encrypted: Bool
+    var filesystem: String
+}
+
+struct RecoveryDisk: Codable, Identifiable, Hashable {
+    var device: String
+    var mediaName: String
+    var size: Int64
+    var blockSize: Int
+    var partitionUUIDs: [String]
+    var volumes: [DiskVolume]
+    var spansMultipleDisks: Bool
+
+    var id: String { partitionUUIDs.isEmpty ? "\(mediaName):\(size)" : partitionUUIDs.sorted().joined(separator: ":") }
+    var name: String { volumes.map(\.name).filter { !$0.isEmpty && $0 != "EFI" }.joined(separator: "、").nilIfEmpty ?? mediaName }
+    var encrypted: Bool { volumes.contains(where: \.encrypted) }
+    var isYellow: Bool { name.contains("黄色") || name.contains("黃色") }
+    var rawPath: String { "/dev/r\(device)" }
+    var filesystems: String { Array(Set(volumes.map(\.filesystem).filter { !$0.isEmpty })).sorted().joined(separator: " / ") }
+}
+
+extension String {
+    var nilIfEmpty: String? { isEmpty ? nil : self }
+}
+
+enum DiskInventory {
+    static func info(_ deviceOrMount: String) throws -> [String: Any] {
+        try Commands.plist(["info", "-plist", deviceOrMount])
+    }
+
+    static func externalDisks() throws -> [RecoveryDisk] {
+        let list = try Commands.plist(["list", "-plist", "external", "physical"])
+        // Fail closed: APFS topology is needed to identify sibling volumes safely.
+        let apfs = try Commands.plist(["apfs", "list", "-plist"])
+        let containers = apfs["Containers"] as? [[String: Any]] ?? []
+        let entries = list["AllDisksAndPartitions"] as? [[String: Any]] ?? []
+        var disks: [RecoveryDisk] = []
+        for entry in entries {
+            guard let device = entry["DeviceIdentifier"] as? String else { continue }
+            let diskInfo = try info(device)
+            guard diskInfo["Internal"] as? Bool == false,
+                  diskInfo["WholeDisk"] as? Bool == true,
+                  diskInfo["VirtualOrPhysical"] as? String == "Physical"
+            else { continue }
+            var volumes: [DiskVolume] = []
+            var spans = false
+            let partitions = entry["Partitions"] as? [[String: Any]] ?? []
+            let partitionIDs = Set(partitions.compactMap { $0["DeviceIdentifier"] as? String })
+            for partition in partitions {
+                guard let pd = partition["DeviceIdentifier"] as? String,
+                      partition["Content"] as? String != "EFI"
+                else { continue }
+                if partition["Content"] as? String != "Apple_APFS" {
+                    let pi = try info(pd)
+                    volumes.append(volume(pi, fallbackDevice: pd))
+                }
+            }
+            for container in containers {
+                let stores = container["PhysicalStores"] as? [[String: Any]] ?? []
+                let storeIDs = stores.compactMap { $0["DeviceIdentifier"] as? String }
+                guard !partitionIDs.isDisjoint(with: storeIDs) else { continue }
+                if stores.count != 1 { spans = true }
+                for v in container["Volumes"] as? [[String: Any]] ?? [] {
+                    guard let vd = v["DeviceIdentifier"] as? String else { continue }
+                    let vi = try info(vd)
+                    volumes.append(volume(vi, fallbackDevice: vd))
+                }
+            }
+            // Whole-disk filesystems have no partition entries.
+            if partitions.isEmpty, let fs = diskInfo["FilesystemType"] as? String, !fs.isEmpty {
+                volumes.append(volume(diskInfo, fallbackDevice: device))
+            }
+            disks.append(RecoveryDisk(
+                device: device,
+                mediaName: diskInfo["MediaName"] as? String ?? diskInfo["IORegistryEntryName"] as? String ?? device,
+                size: (diskInfo["TotalSize"] as? NSNumber)?.int64Value ?? (entry["Size"] as? NSNumber)?.int64Value ?? 0,
+                blockSize: (diskInfo["DeviceBlockSize"] as? NSNumber)?.intValue ?? 512,
+                partitionUUIDs: partitions.compactMap { $0["DiskUUID"] as? String },
+                volumes: volumes, spansMultipleDisks: spans))
+        }
+        return disks.sorted { a, b in a.isYellow != b.isYellow ? a.isYellow : a.name.localizedStandardCompare(b.name) == .orderedAscending }
+    }
+
+    private static func volume(_ info: [String: Any], fallbackDevice: String) -> DiskVolume {
+        DiskVolume(device: info["DeviceIdentifier"] as? String ?? fallbackDevice,
+                   name: info["VolumeName"] as? String ?? fallbackDevice,
+                   mountPoint: (info["MountPoint"] as? String)?.nilIfEmpty,
+                   encrypted: (info["Encryption"] as? Bool == true) || (info["FileVault"] as? Bool == true) || (info["Locked"] as? Bool == true),
+                   filesystem: info["FilesystemUserVisibleName"] as? String ?? info["FilesystemType"] as? String ?? "")
+    }
+
+    static func resolve(_ expected: RecoveryDisk) throws -> RecoveryDisk {
+        let matches = try externalDisks().filter { $0.id == expected.id && $0.size == expected.size && $0.mediaName == expected.mediaName }
+        guard matches.count == 1, let disk = matches.first else {
+            throw RecoveryError("來源硬碟已拔除、身分有變或無法唯一識別。請重新整理後選擇硬碟。")
+        }
+        guard !disk.partitionUUIDs.isEmpty else { throw RecoveryError("這顆硬碟沒有可核對的分割區 UUID；為避免掃錯裝置，本版不直接掃描它。請改用其磁碟映像。") }
+        guard !disk.encrypted else { throw RecoveryError("來源含有加密卷宗。本版的檔案特徵掃描無法還原加密資料，請先使用支援該加密格式的恢復工具。") }
+        guard !disk.spansMultipleDisks else { throw RecoveryError("來源是跨磁碟容器，本版只支援單顆實體外接硬碟。") }
+        return disk
+    }
+
+    static func volumeRoot(for path: URL) throws -> URL {
+        let resolved = path.resolvingSymlinksInPath().standardizedFileURL
+        let values = try resolved.resourceValues(forKeys: [.volumeURLKey])
+        guard let root = values.volume else { throw RecoveryError("無法識別儲存位置所在的磁碟。") }
+        return root
+    }
+
+    static func physicalDevices(for path: URL) throws -> Set<String> {
+        let root = try volumeRoot(for: path)
+        let vi = try info(root.path)
+        if let stores = vi["APFSPhysicalStores"] as? [[String: Any]], !stores.isEmpty {
+            return try Set(stores.map { store in
+                guard let id = store["APFSPhysicalStore"] as? String else { throw RecoveryError("無法識別 APFS 實體磁碟。") }
+                let pi = try info(id)
+                guard let parent = pi["ParentWholeDisk"] as? String else { throw RecoveryError("無法識別 APFS 實體磁碟。") }
+                return parent
+            })
+        }
+        guard let parent = vi["ParentWholeDisk"] as? String else { throw RecoveryError("無法識別儲存位置的實體磁碟；請選擇本機或直接連接的磁碟。") }
+        return [parent]
+    }
+
+    static func ensureDifferentDisk(source: RecoveryDisk, destination: URL) throws {
+        let devices = try physicalDevices(for: destination)
+        guard !devices.contains(source.device) else {
+            throw RecoveryError("儲存位置與來源在同一顆實體硬碟，會覆寫待恢復的資料。請選擇另一顆硬碟。")
+        }
+    }
+
+    static func availableBytes(at url: URL) throws -> Int64 {
+        let attrs = try FileManager.default.attributesOfFileSystem(forPath: url.path)
+        guard let bytes = attrs[.systemFreeSize] as? NSNumber else { throw RecoveryError("無法取得儲存位置的剩餘空間。") }
+        return bytes.int64Value
+    }
+
+    static func validateDestination(_ destination: URL, source: RecoverySource) throws {
+        let fm = FileManager.default
+        var directory: ObjCBool = false
+        guard fm.fileExists(atPath: destination.path, isDirectory: &directory), directory.boolValue else {
+            throw RecoveryError("請選擇已存在、可寫入的儲存資料夾。")
+        }
+        guard fm.isWritableFile(atPath: destination.path) else { throw RecoveryError("無法寫入儲存資料夾。") }
+        if let disk = source.disk { try ensureDifferentDisk(source: disk, destination: destination) }
+        let root = try volumeRoot(for: destination)
+        let vi = try info(root.path)
+        let fs = (vi["FilesystemType"] as? String ?? "").lowercased()
+        guard fs != "msdos" else { throw RecoveryError("FAT32 無法儲存超過 4GB 的影片。請選擇 APFS、HFS+ 或 exFAT 磁碟。") }
+        guard try availableBytes(at: destination) >= 1_073_741_824 else { throw RecoveryError("儲存位置剩餘空間不足 1GB，請選擇空間更多的磁碟。") }
+    }
+}
+
+struct RecoverySource: Codable, Hashable {
+    var disk: RecoveryDisk?
+    var imagePath: String?
+    var imageSize: Int64?
+    var imageResourceID: UInt64?
+    var name: String { disk?.name ?? URL(fileURLWithPath: imagePath ?? "").lastPathComponent }
+    var size: Int64 { disk?.size ?? imageSize ?? 0 }
+    var isDevice: Bool { disk != nil }
+
+    static func image(_ url: URL) throws -> RecoverySource {
+        let real = url.resolvingSymlinksInPath().standardizedFileURL
+        let values = try real.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+        guard values.isRegularFile == true, let size = values.fileSize, size >= 512 else {
+            throw RecoveryError("請選擇至少 512 bytes 的原始磁碟映像檔（.dd、.img 或未壓縮 .dmg）。")
+        }
+        let attrs = try FileManager.default.attributesOfItem(atPath: real.path)
+        return RecoverySource(imagePath: real.path, imageSize: Int64(size), imageResourceID: (attrs[.systemFileNumber] as? NSNumber)?.uint64Value)
+    }
+
+    func checkedImageURL() throws -> URL {
+        guard let imagePath else { throw RecoveryError("未選擇來源。") }
+        let fresh = try RecoverySource.image(URL(fileURLWithPath: imagePath))
+        guard fresh.imageSize == imageSize, fresh.imageResourceID == imageResourceID else {
+            throw RecoveryError("映像檔已被替換或大小有變，不能延續這個掃描。")
+        }
+        // Compressed/encrypted Apple disk images are containers, not raw sectors.
+        let handle = try FileHandle(forReadingFrom: URL(fileURLWithPath: imagePath))
+        defer { try? handle.close() }
+        if let end = try? handle.seekToEnd(), end >= 512 {
+            try handle.seek(toOffset: end - 512)
+            let trailer = try handle.read(upToCount: 512) ?? Data()
+            if trailer.prefix(4) == Data("koly".utf8) {
+                throw RecoveryError("這是封裝的 Apple DMG，不能直接當成原始磁區掃描。請先轉換為 .dd／.img 原始映像，或直接掃描實體外接硬碟。")
+            }
+        }
+        return URL(fileURLWithPath: imagePath)
+    }
+}
+
+struct RecoveryConfig: Codable {
+    var version: Int = 1
+    var id: String
+    var createdAt: Date
+    var ownerUID: UInt32
+    var source: RecoverySource
+    var jobPath: String
+    var photos: Bool
+    var videos: Bool
+    var keepBroken: Bool
+
+    var jobURL: URL { URL(fileURLWithPath: jobPath, isDirectory: true) }
+    var configURL: URL { jobURL.appendingPathComponent("工作設定.json") }
+    var stateURL: URL { jobURL.appendingPathComponent("掃描狀態.json") }
+    var canResume: Bool { FileManager.default.fileExists(atPath: jobURL.appendingPathComponent("photorec.ses").path) }
+
+    var engineCommand: String {
+        // HEIC and MP4 share the MOV file family in PhotoRec 7.2.
+        var types = [String]()
+        if photos { types += ["jpg", "png", "gif", "tif", "bmp", "crw", "raf", "orf", "rw2", "mrw", "x3f"] }
+        if photos || videos { types += ["mov"] }
+        if videos { types += ["riff", "mpg", "mkv", "flv", "m2ts", "asf"] }
+        let options = keepBroken ? "keep_corrupted_file" : "keep_corrupted_file_no"
+        let blockSize = max(512, source.disk?.blockSize ?? 512)
+        return "partition_none,blocksize,\(blockSize),options,\(options),fileopt,everything,disable," + types.map { "\($0),enable" }.joined(separator: ",") + ",wholespace,search"
+    }
+}
+
+enum JobPhase: String, Codable {
+    case preparing, authorizing, scanning, pausing, paused, completed, failed, interrupted
+    var active: Bool { [.preparing, .authorizing, .scanning, .pausing].contains(self) }
+    var title: String {
+        switch self {
+        case .preparing: return "正在核對磁碟"
+        case .authorizing: return "等待系統授權"
+        case .scanning: return "正在搜尋相片與影片"
+        case .pausing: return "正在儲存掃描進度"
+        case .paused: return "掃描已暫停"
+        case .completed: return "掃描已完成"
+        case .failed: return "掃描已停止"
+        case .interrupted: return "掃描中斷，可嘗試繼續"
+        }
+    }
+}
+
+struct RecoveryState: Codable {
+    var phase: JobPhase
+    var message: String
+    var updatedAt: Date = Date()
+    var pid: Int32 = 0
+    var enginePID: Int32 = 0
+    var pass: Int = 0
+    var offset: Int64 = 0
+    var total: Int64 = 0
+    var found: Int = 0
+    var elapsed: Double = 0
+    var bytesPerSecond: Double = 0
+    var readErrors: Int = 0
+    var remountMessage: String = ""
+    var fraction: Double { total > 0 ? min(1, max(0, Double(offset) / Double(total))) : 0 }
+}
+
+enum JobFiles {
+    static func supportURL(ownerUID: UInt32) throws -> URL {
+        guard let account = getpwuid(uid_t(ownerUID)) else { throw RecoveryError("找不到使用者帳戶。") }
+        return URL(fileURLWithPath: String(cString: account.pointee.pw_dir), isDirectory: true)
+            .appendingPathComponent("Library/Application Support/ShiguangRecovery", isDirectory: true)
+    }
+
+    static func lockURL(_ config: RecoveryConfig) throws -> URL {
+        try supportURL(ownerUID: config.ownerUID).appendingPathComponent("Locks/\(config.id).lock")
+    }
+
+    static func launchConfig(_ config: RecoveryConfig) throws -> URL {
+        let support = try supportURL(ownerUID: config.ownerUID)
+        let fm = FileManager.default
+        for dir in ["Launch", "Locks"] {
+            try fm.createDirectory(at: support.appendingPathComponent(dir, isDirectory: true), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        }
+        let lock = try lockURL(config)
+        let fd = open(lock.path, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { throw RecoveryError("無法建立本機工作鎖。") }
+        close(fd)
+        let url = support.appendingPathComponent("Launch/\(config.id).json")
+        try write(config, to: url)
+        return url
+    }
+
+    static func isRunning(_ job: URL) -> Bool {
+        guard let config = try? read(RecoveryConfig.self, from: job.appendingPathComponent("工作設定.json")),
+              let lock = try? lockURL(config) else { return false }
+        let fd = open(lock.path, O_RDWR | O_NOFOLLOW)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        if flock(fd, LOCK_EX | LOCK_NB) == 0 { flock(fd, LOCK_UN); return false }
+        return errno == EWOULDBLOCK
+    }
+    static let encoder: JSONEncoder = {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        encoder.dateEncodingStrategy = .iso8601
+        return encoder
+    }()
+    static let decoder: JSONDecoder = {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return decoder
+    }()
+    static func write<T: Encodable>(_ value: T, to url: URL) throws {
+        try encoder.encode(value).write(to: url, options: .atomic)
+    }
+    static func read<T: Decodable>(_ type: T.Type, from url: URL) throws -> T {
+        try decoder.decode(type, from: Data(contentsOf: url))
+    }
+    static func prepare(source: RecoverySource, destination: URL, photos: Bool, videos: Bool, keepBroken: Bool) throws -> RecoveryConfig {
+        guard photos || videos else { throw RecoveryError("請至少選擇相片或影片。") }
+        var checked = source
+        if let disk = source.disk { checked.disk = try DiskInventory.resolve(disk) }
+        else { _ = try source.checkedImageURL() }
+        let real = destination.resolvingSymlinksInPath().standardizedFileURL
+        try DiskInventory.validateDestination(real, source: checked)
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(identifier: "Asia/Shanghai")
+        formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
+        let id = UUID().uuidString
+        let parent = real.appendingPathComponent("拾光恢復結果", isDirectory: true)
+        if FileManager.default.fileExists(atPath: parent.path) {
+            guard parent.resolvingSymlinksInPath().standardizedFileURL.path == parent.standardizedFileURL.path else { throw RecoveryError("結果資料夾是符號連結，請選擇其他儲存位置。") }
+        }
+        let job = parent.appendingPathComponent("\(formatter.string(from: Date()))_\(id.prefix(6))", isDirectory: true)
+        try FileManager.default.createDirectory(at: job, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let config = RecoveryConfig(id: id, createdAt: Date(), ownerUID: getuid(), source: checked, jobPath: job.path, photos: photos, videos: videos, keepBroken: keepBroken)
+        try write(config, to: config.configURL)
+        _ = try launchConfig(config)
+        try write(RecoveryState(phase: .preparing, message: "準備掃描；來源只會以唯讀方式開啟。", total: checked.size), to: config.stateURL)
+        return config
+    }
+
+    static func validateForWorker(_ config: RecoveryConfig, configURL: URL) throws {
+        guard config.version == 1, UUID(uuidString: config.id) != nil, config.ownerUID > 0,
+              config.photos || config.videos, (config.source.disk != nil) != (config.source.imagePath != nil)
+        else { throw RecoveryError("工作設定不完整。") }
+        let job = config.jobURL
+        let bootstrap = try supportURL(ownerUID: config.ownerUID).appendingPathComponent("Launch/\(config.id).json")
+        guard configURL.standardizedFileURL.path == config.configURL.path || configURL.standardizedFileURL.path == bootstrap.path else { throw RecoveryError("工作設定路徑不符。") }
+        var st = stat()
+        guard lstat(configURL.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_uid == config.ownerUID else { throw RecoveryError("工作設定的擁有者或權限不符。") }
+        // Elevated startup reads only this internal bootstrap. All removable
+        // volume access and output validation happen after permanent uid drop.
+        if geteuid() != 0 {
+            guard job.path == job.resolvingSymlinksInPath().standardizedFileURL.path,
+                  lstat(job.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR, st.st_uid == config.ownerUID,
+                  (st.st_mode & 0o022) == 0 else { throw RecoveryError("工作資料夾的擁有者或權限不符。") }
+        }
+        guard getuid() == 0 || getuid() == config.ownerUID else { throw RecoveryError("工作不是由目前使用者建立。") }
+    }
+}
+
+enum MediaKind: String, CaseIterable { case all = "全部", photo = "相片", video = "影片", fragment = "片段" }
+struct RecoveredMedia: Identifiable, Hashable {
+    var url: URL
+    var size: Int64
+    var modified: Date
+    var kind: MediaKind
+    var isThumbnail: Bool
+    var isBroken: Bool
+    var id: String { url.path }
+    var name: String { url.lastPathComponent }
+}
+
+struct MediaIndex {
+    var items: [RecoveredMedia]
+    var bytes: Int64
+    var photos: Int { items.filter { $0.kind == .photo }.count }
+    var videos: Int { items.filter { $0.kind == .video }.count }
+
+    static let photoExtensions: Set<String> = ["jpg", "jpeg", "png", "heic", "heif", "gif", "tif", "tiff", "bmp", "webp", "jp2", "cr2", "cr3", "crw", "nef", "arw", "dng", "orf", "rw2", "raf", "mrw", "x3f", "pef", "sr2"]
+    static let videoExtensions: Set<String> = ["mov", "mp4", "m4v", "avi", "mkv", "mpg", "mpeg", "m2ts", "mts", "ts", "3gp", "3g2", "flv", "wmv", "asf", "webm"]
+
+    static func read(_ job: URL) -> MediaIndex {
+        let fm = FileManager.default
+        let keys: [URLResourceKey] = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey]
+        var items: [RecoveredMedia] = []
+        let children = (try? fm.contentsOfDirectory(at: job, includingPropertiesForKeys: nil)) ?? []
+        for dir in children where dir.lastPathComponent.hasPrefix("recup_dir.") {
+            guard let dv = try? dir.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]), dv.isDirectory == true, dv.isSymbolicLink != true,
+                  let enumerator = fm.enumerator(at: dir, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { continue }
+            while let url = enumerator.nextObject() as? URL {
+                guard let v = try? url.resourceValues(forKeys: Set(keys)), v.isRegularFile == true, v.isSymbolicLink != true else { continue }
+                let ext = url.pathExtension.lowercased()
+                let fragment = url.lastPathComponent.contains("_mdat") || url.lastPathComponent.contains("_ftyp")
+                let kind: MediaKind
+                if fragment { kind = .fragment }
+                else if photoExtensions.contains(ext) { kind = .photo }
+                else if videoExtensions.contains(ext) { kind = .video }
+                else { continue }
+                guard let size = v.fileSize, size > 0 else { continue }
+                items.append(RecoveredMedia(url: url, size: Int64(size), modified: v.contentModificationDate ?? .distantPast,
+                                            kind: kind, isThumbnail: url.lastPathComponent.hasPrefix("t"), isBroken: url.lastPathComponent.hasPrefix("b") || fragment))
+            }
+        }
+        items.sort { a, b in a.modified != b.modified ? a.modified > b.modified : a.name.localizedStandardCompare(b.name) == .orderedAscending }
+        return MediaIndex(items: items, bytes: items.reduce(0) { $0 + $1.size })
+    }
+}
+
+func formattedBytes(_ bytes: Int64) -> String { ByteCountFormatter.string(fromByteCount: bytes, countStyle: .decimal) }
+func formattedDuration(_ seconds: Double) -> String {
+    guard seconds.isFinite && seconds >= 0 else { return "估算中" }
+    let value = Int(seconds)
+    if value >= 3600 { return "\(value / 3600) 小時 \(value % 3600 / 60) 分" }
+    if value >= 60 { return "\(value / 60) 分 \(value % 60) 秒" }
+    return "\(value) 秒"
+}
+
+func shellQuote(_ value: String) -> String { "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'" }

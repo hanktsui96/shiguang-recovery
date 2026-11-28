@@ -1,0 +1,550 @@
+import SwiftUI
+import AppKit
+import QuickLookThumbnailing
+import Combine
+
+private let xpBlue = Color(red: 0.04, green: 0.25, blue: 0.77)
+private let xpInk = Color(red: 0.10, green: 0.14, blue: 0.20)
+private let xpCream = Color(red: 0.93, green: 0.92, blue: 0.87)
+private let xpEdge = Color(red: 0.48, green: 0.53, blue: 0.61)
+private let xpGreen = Color(red: 0.20, green: 0.49, blue: 0.23)
+private let xpGold = Color(red: 0.93, green: 0.65, blue: 0.20)
+
+@main
+struct ShiguangRecoveryApp: App {
+    @StateObject private var model = AppModel()
+    var body: some Scene {
+        WindowGroup("拾光恢復") {
+            RootView().environmentObject(model).preferredColorScheme(.light).ignoresSafeArea(.container, edges: .top)
+                .frame(minWidth: 1000, minHeight: 690)
+        }
+        .defaultSize(width: 1180, height: 810)
+        .windowStyle(.hiddenTitleBar)
+        .commands {
+            CommandGroup(replacing: .newItem) {
+                Button(model.t("new_scan")) { model.newScan() }.keyboardShortcut("n").disabled(model.busy || model.comparisonRunning)
+                Button(model.t("open_job")) { model.openExistingJob() }.keyboardShortcut("o").disabled(model.busy || model.comparisonRunning)
+            }
+            CommandGroup(after: .help) {
+                Button(model.t("help_menu")) {
+                    if let url = Bundle.main.url(forResource: "使用說明", withExtension: "txt") { NSWorkspace.shared.open(url) }
+                }
+                Button(model.t("permissions")) { openPermissions() }
+            }
+        }
+    }
+}
+
+private func openPermissions() {
+    NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!)
+}
+
+private struct WindowSetup: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        DispatchQueue.main.async { configure(view.window) }
+        return view
+    }
+    func updateNSView(_ view: NSView, context: Context) { DispatchQueue.main.async { configure(view.window) } }
+    private func configure(_ window: NSWindow?) {
+        guard let window else { return }
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.isMovableByWindowBackground = true
+        window.standardWindowButton(.closeButton)?.isHidden = true
+        window.standardWindowButton(.miniaturizeButton)?.isHidden = true
+        window.standardWindowButton(.zoomButton)?.isHidden = true
+        window.backgroundColor = NSColor(xpCream)
+    }
+}
+
+private struct XPButtonStyle: ButtonStyle {
+    var selected = false
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .foregroundStyle(xpInk)
+            .padding(.horizontal, 10).padding(.vertical, 7)
+            .background(LinearGradient(colors: configuration.isPressed || selected ? [Color(red: 0.80, green: 0.87, blue: 0.97), .white] : [.white, xpCream], startPoint: .top, endPoint: .bottom))
+            .overlay(RoundedRectangle(cornerRadius: 3).stroke(selected ? xpBlue : xpEdge, lineWidth: selected ? 1.5 : 1))
+            .clipShape(RoundedRectangle(cornerRadius: 3))
+            .opacity(configuration.isPressed ? 0.8 : 1)
+    }
+}
+
+private struct ToolButton: View {
+    var icon: String
+    var title: String
+    var tint: Color = xpBlue
+    var action: () -> Void
+    var body: some View {
+        Button(action: action) { Image(systemName: icon).font(.system(size: 21, weight: .medium)).foregroundStyle(tint).frame(width: 25, height: 23) }
+            .buttonStyle(XPButtonStyle()).help(title).accessibilityLabel(title)
+    }
+}
+
+private struct RootView: View {
+    @EnvironmentObject var model: AppModel
+    private let timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
+    var body: some View {
+        VStack(spacing: 0) {
+            TitleBar()
+            MenuBar()
+            Toolbar()
+            HStack(spacing: 0) {
+                Sidebar().frame(width: 216)
+                Rectangle().fill(xpEdge.opacity(0.55)).frame(width: 1)
+                Group {
+                    switch model.section {
+                    case .scan: ScanView()
+                    case .results: ResultsView()
+                    case .history: HistoryView()
+                    }
+                }.frame(maxWidth: .infinity, maxHeight: .infinity).background(.white)
+            }
+            StatusBar()
+        }
+        .font(.custom(model.language.fontName, size: 14))
+        .foregroundStyle(xpInk).tint(xpBlue)
+        .background(xpCream)
+        .overlay(Rectangle().stroke(xpBlue, lineWidth: 2))
+        .background(WindowSetup())
+        .environment(\.layoutDirection, model.language.isRTL ? .rightToLeft : .leftToRight)
+        .onReceive(timer) { _ in model.poll() }
+        .alert(model.t("error"), isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {
+            Button(model.t("ok")) { model.error = nil }
+        } message: { Text(model.error ?? "") }
+    }
+}
+
+private struct TitleBar: View {
+    @EnvironmentObject var model: AppModel
+    var body: some View {
+        HStack(spacing: 8) {
+            DriveLogo().frame(width: 26, height: 26)
+            Text(model.decorative("title")).font(.custom(model.language.fontName, size: 17).weight(.bold)).shadow(color: .black.opacity(0.5), radius: 0, x: 1, y: 1)
+            if model.demoMode { Text("DEMO").font(.system(size: 11, weight: .bold, design: .monospaced)).padding(.horizontal, 6).padding(.vertical, 3).background(.white.opacity(0.2)) }
+            Spacer()
+            chrome("minus", title: model.t("minimize")) { NSApp.keyWindow?.miniaturize(nil) }
+            chrome("square", title: model.t("maximize")) { NSApp.keyWindow?.zoom(nil) }
+            chrome("xmark", title: model.t("close"), red: true) { NSApp.keyWindow?.performClose(nil) }
+        }
+        .foregroundStyle(.white).padding(.horizontal, 9).frame(height: 40)
+        .background(LinearGradient(stops: [.init(color: Color(red: 0.30, green: 0.62, blue: 1), location: 0), .init(color: xpBlue, location: 0.22), .init(color: Color(red: 0.02, green: 0.33, blue: 0.87), location: 0.84), .init(color: xpBlue, location: 1)], startPoint: .top, endPoint: .bottom))
+    }
+    private func chrome(_ icon: String, title: String, red: Bool = false, action: @escaping () -> Void) -> some View {
+        Button(action: action) { Image(systemName: icon).font(.system(size: 12, weight: .bold)).frame(width: 25, height: 24).background(LinearGradient(colors: red ? [Color(red: 1, green: 0.60, blue: 0.42), Color(red: 0.77, green: 0.15, blue: 0.09)] : [.white.opacity(0.45), .white.opacity(0.06)], startPoint: .topLeading, endPoint: .bottomTrailing)).overlay(RoundedRectangle(cornerRadius: 3).stroke(.white.opacity(0.9))).clipShape(RoundedRectangle(cornerRadius: 3)) }
+            .buttonStyle(.plain).help(title).accessibilityLabel(title)
+    }
+}
+
+private struct DriveLogo: View {
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 4).fill(LinearGradient(colors: [Color(red: 1, green: 0.90, blue: 0.36), xpGold], startPoint: .topLeading, endPoint: .bottomTrailing)).rotationEffect(.degrees(-8))
+            Image(systemName: "photo.fill").font(.system(size: 15)).foregroundStyle(.white).rotationEffect(.degrees(-8)).shadow(color: .brown.opacity(0.6), radius: 0, x: 1, y: 1)
+            Circle().fill(xpGreen).frame(width: 4, height: 4).offset(x: 8, y: 8)
+        }.padding(2).accessibilityHidden(true)
+    }
+}
+
+private struct MenuBar: View {
+    @EnvironmentObject var model: AppModel
+    var body: some View {
+        HStack(spacing: 18) {
+            Menu(model.t("file_menu")) {
+                Button(model.t("new_scan"), action: model.newScan).disabled(model.busy || model.comparisonRunning)
+                Button(model.t("open_job"), action: model.openExistingJob).disabled(model.busy || model.comparisonRunning)
+                Button(model.t("image"), action: model.chooseImage).disabled(model.busy || model.comparisonRunning)
+                Divider()
+                Button(model.t("quit")) { NSApp.terminate(nil) }
+            }
+            Menu(model.t("view_menu")) {
+                ForEach(AppSection.allCases) { section in Button(model.t(section.key)) { model.section = section } }
+                Divider()
+                Toggle(model.t("thumbnails"), isOn: $model.hideThumbnails)
+            }
+            Menu(model.t("tools_menu")) {
+                Button(model.t("compare"), action: model.startComparison).disabled(model.busy || model.job?.source.isDevice != true || model.demoMode)
+                Button(model.t("stop_compare"), action: model.stopComparison).disabled(!model.comparisonRunning)
+                Button(model.t("readonly_mount"), action: model.mountSourceReadOnly).disabled(model.busy || model.job?.source.isDevice != true || model.demoMode)
+                Button(model.t("log"), action: model.openLog).disabled(model.job == nil || model.demoMode)
+            }
+            Menu(model.t("help_menu")) {
+                Button(model.t("permissions"), action: openPermissions)
+                Button("GitHub") { NSWorkspace.shared.open(URL(string: "https://github.com/hanktsui96/shiguang-recovery")!) }
+            }
+            Spacer()
+        }.menuStyle(.borderlessButton).fixedSize(horizontal: false, vertical: true).padding(.horizontal, 13).padding(.vertical, 5)
+    }
+}
+
+private extension AppSection {
+    var key: String { switch self { case .scan: return "scan"; case .results: return "files"; case .history: return "history" } }
+}
+
+private struct Toolbar: View {
+    @EnvironmentObject var model: AppModel
+    var body: some View {
+        HStack(spacing: 7) {
+            ToolButton(icon: "externaldrive.fill", title: model.t("new_scan"), tint: xpGold) { model.newScan() }.disabled(model.busy || model.comparisonRunning)
+            ToolButton(icon: "folder.badge.plus", title: model.t("open_job"), tint: xpGold) { model.openExistingJob() }.disabled(model.busy || model.comparisonRunning)
+            Divider().frame(height: 30).padding(.horizontal, 3)
+            if model.state?.phase == .scanning || model.state?.phase == .preparing {
+                ToolButton(icon: "pause.fill", title: model.t("tip_pause")) { model.pause() }
+            } else if model.canResume {
+                ToolButton(icon: "play.fill", title: model.t("tip_resume"), tint: xpGreen) { model.resume() }.disabled(model.demoMode)
+            } else {
+                ToolButton(icon: "play.fill", title: model.t("tip_start"), tint: xpGreen) { model.start() }.disabled(!model.canStart)
+            }
+            ToolButton(icon: model.comparisonRunning ? "stop.circle" : "rectangle.on.rectangle.slash", title: model.t(model.comparisonRunning ? "stop_compare" : "tip_compare"), tint: xpGreen) {
+                if model.comparisonRunning { model.stopComparison() } else { model.startComparison() }
+            }.disabled(model.busy || model.job?.source.isDevice != true || model.demoMode)
+            ToolButton(icon: "folder.fill", title: model.t("folder"), tint: xpGold) { model.openFolder() }.disabled(model.job == nil || model.demoMode)
+            ToolButton(icon: "arrow.clockwise", title: model.t("refresh")) { model.refreshDisks(); model.refreshIndex(force: true); model.pollComparison() }.disabled(model.refreshing || model.demoMode)
+            Spacer()
+            Image(systemName: "lock.shield.fill").foregroundStyle(xpGreen).help(model.t("tip_source")).accessibilityLabel(model.t("read_only"))
+            LanguageMenu()
+        }.padding(.horizontal, 10).padding(.vertical, 9)
+        .background(LinearGradient(colors: [.white, xpCream], startPoint: .top, endPoint: .bottom))
+        .overlay(alignment: .bottom) { Rectangle().fill(xpEdge.opacity(0.5)).frame(height: 1) }
+    }
+}
+
+private struct LanguageMenu: View {
+    @EnvironmentObject var model: AppModel
+    var body: some View {
+        Menu {
+            ForEach(InterfaceLanguage.allCases) { language in
+                Button { model.chooseLanguage(language) } label: {
+                    if model.language == language && !model.martianMode { Label(language.name, systemImage: "checkmark") } else { Text(language.name) }
+                }
+            }
+            Divider()
+            Menu("火星文 · Mars") {
+                ForEach(MartianProfile.allCases) { profile in Button(profile.name) { model.chooseMartian(profile) } }
+            }
+        } label: {
+            HStack(spacing: 5) { Image(systemName: "globe").font(.system(size: 19)); Text(model.language.short).font(.system(size: 12, weight: .bold)) }
+        }.menuStyle(.borderlessButton).fixedSize().frame(width: 80).help(model.t("tip_language")).accessibilityLabel(model.language.name)
+    }
+}
+
+private struct Sidebar: View {
+    @EnvironmentObject var model: AppModel
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(spacing: 1) {
+                ForEach(AppSection.allCases) { section in
+                    Button { model.section = section } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: section.icon).font(.system(size: 19)).frame(width: 25)
+                            Text(model.decorative(section.key)).lineLimit(1)
+                            Spacer()
+                        }.padding(.horizontal, 12).padding(.vertical, 11)
+                        .foregroundStyle(model.section == section ? xpBlue : xpInk)
+                        .background(model.section == section ? .white : .white.opacity(0.35))
+                    }.buttonStyle(.plain)
+                }
+            }.overlay(Rectangle().stroke(.white, lineWidth: 1))
+            if model.section == .results {
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(ExistingFilter.allCases) { filter in FilterRow(filter: filter) }
+                }.background(.white.opacity(0.8)).overlay(Rectangle().stroke(.white, lineWidth: 1))
+                Toggle(isOn: $model.hideThumbnails) { Image(systemName: "photo.stack").font(.system(size: 17)) }
+                    .toggleStyle(.checkbox).help(model.t("thumbnails")).accessibilityLabel(model.t("thumbnails"))
+            }
+            Spacer(minLength: 8)
+            HomePicture().frame(height: 134).overlay(Rectangle().stroke(.white, lineWidth: 4)).shadow(color: xpBlue.opacity(0.15), radius: 0, x: 2, y: 2)
+            HStack(spacing: 6) {
+                Image(systemName: "externaldrive.fill").foregroundStyle(xpGold)
+                Text(model.job?.source.name ?? model.source?.name ?? model.t("source")).lineLimit(1).truncationMode(.middle)
+            }.font(.custom(model.language.fontName, size: 12)).help(model.job?.source.name ?? model.t("tip_source"))
+        }.padding(14)
+        .background(LinearGradient(colors: [Color(red: 0.77, green: 0.84, blue: 0.98), Color(red: 0.64, green: 0.74, blue: 0.92)], startPoint: .top, endPoint: .bottom))
+    }
+}
+
+private struct FilterRow: View {
+    @EnvironmentObject var model: AppModel
+    var filter: ExistingFilter
+    private var icon: String { switch filter { case .exclude: return "rectangle.on.rectangle.slash"; case .all: return "square.grid.2x2"; case .existing: return "checkmark.seal.fill"; case .unmatched: return "photo.badge.magnifyingglass"; case .pending: return "hourglass" } }
+    private var count: Int {
+        let c = model.comparisonCounts
+        switch filter { case .exclude: return c.unmatched + c.pending; case .all: return c.existing + c.unmatched + c.pending; case .existing: return c.existing; case .unmatched: return c.unmatched; case .pending: return c.pending }
+    }
+    var body: some View {
+        Button { model.existingFilter = filter; model.limit = 120 } label: {
+            HStack(spacing: 8) {
+                Image(systemName: icon).frame(width: 20).foregroundStyle(filter == .existing ? xpGreen : xpBlue)
+                Text(model.t(filter.key)).lineLimit(1).minimumScaleFactor(0.85)
+                Spacer(minLength: 2)
+                Text(count.formatted()).font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
+            }.padding(.horizontal, 9).padding(.vertical, 10).background(model.existingFilter == filter ? xpBlue.opacity(0.12) : .clear)
+        }.buttonStyle(.plain).font(.custom(model.language.fontName, size: 12))
+            .help(model.t(filter == .existing ? "tip_existing" : filter == .unmatched ? "tip_unmatched" : filter == .pending ? "tip_pending" : "tip_exclude"))
+    }
+}
+
+private struct HomePicture: View {
+    var body: some View {
+        GeometryReader { geometry in
+            if let url = Bundle.main.url(forResource: "guangdong-home-2000", withExtension: "png"), let picture = NSImage(contentsOf: url) {
+                Image(nsImage: picture).resizable().scaledToFill().frame(width: geometry.size.width, height: geometry.size.height).clipped()
+            } else { Color(red: 0.55, green: 0.73, blue: 0.63) }
+        }.accessibilityHidden(true)
+    }
+}
+
+private struct ScanView: View {
+    @EnvironmentObject var model: AppModel
+    var body: some View {
+        VStack(spacing: 0) {
+            if model.job != nil { ProgressStrip() }
+            HStack(spacing: 20) {
+                VStack(alignment: .leading, spacing: 20) {
+                    sourceBox
+                    destinationBox
+                    HStack(spacing: 22) {
+                        Toggle(isOn: $model.photos) { Label(model.t("photo"), systemImage: "photo.fill") }
+                        Toggle(isOn: $model.videos) { Label(model.t("video"), systemImage: "film.fill") }
+                    }.toggleStyle(.checkbox).disabled(model.busy || model.job != nil)
+                    HStack {
+                        Toggle(isOn: $model.keepBroken) { Image(systemName: "puzzlepiece.extension") }.toggleStyle(.checkbox).help(model.t("tip_broken")).accessibilityLabel(model.t("keep_broken"))
+                        Spacer()
+                        Button { if model.canResume { model.resume() } else { model.start() } } label: {
+                            Label(model.t(model.canResume ? "resume" : "start"), systemImage: "play.fill").font(.custom(model.language.fontName, size: 16)).foregroundStyle(xpGreen).padding(.horizontal, 14)
+                        }.buttonStyle(XPButtonStyle()).disabled(model.demoMode || (model.canResume ? model.busy : !model.canStart)).help(model.t(model.canResume ? "tip_resume" : "tip_start"))
+                    }
+                }.frame(maxWidth: .infinity)
+                HomePicture().frame(width: 250).overlay(Rectangle().stroke(.white, lineWidth: 7)).overlay(Rectangle().stroke(xpEdge.opacity(0.5))).shadow(color: .black.opacity(0.15), radius: 0, x: 3, y: 3)
+            }.padding(28).frame(maxHeight: 410)
+            Spacer(minLength: 10)
+        }
+    }
+    private var sourceBox: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            Text(model.t("source")).foregroundStyle(xpBlue)
+            if model.disks.isEmpty && model.imageSource == nil {
+                Button { model.refreshDisks() } label: { Label(model.t("no_drives"), systemImage: "externaldrive") }.buttonStyle(XPButtonStyle()).disabled(model.refreshing)
+            }
+            ForEach(model.disks) { disk in
+                Button { model.chooseDisk(disk) } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: "externaldrive.fill").font(.system(size: 30)).foregroundStyle(xpGold)
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(disk.name).lineLimit(1)
+                            Text(formattedBytes(disk.size)).font(.system(size: 12, design: .monospaced)).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Image(systemName: model.selectedDiskID == disk.id ? "checkmark.circle.fill" : "circle").foregroundStyle(xpBlue)
+                    }.padding(4)
+                }.buttonStyle(XPButtonStyle(selected: model.selectedDiskID == disk.id)).disabled(model.busy || model.job != nil).help(model.t("tip_source"))
+            }
+            if let image = model.imageSource { Label(image.name, systemImage: "doc.zipper").lineLimit(1) }
+            Button { model.chooseImage() } label: { Image(systemName: "doc.badge.plus") }.buttonStyle(.plain).foregroundStyle(xpBlue).help(model.t("tip_image")).accessibilityLabel(model.t("image")).disabled(model.busy || model.job != nil)
+        }
+    }
+    private var destinationBox: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            Text(model.t("destination")).foregroundStyle(xpBlue)
+            Button { model.chooseDestination() } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: "folder.fill").font(.system(size: 30)).foregroundStyle(xpGold)
+                    Text(model.destinationLabel).lineLimit(1).truncationMode(.middle)
+                    Spacer()
+                    Image(systemName: "ellipsis")
+                }.padding(5)
+            }.buttonStyle(XPButtonStyle()).help(model.destination.path).disabled(model.busy || model.job != nil || model.demoMode)
+        }
+    }
+}
+
+private struct XPProgress: View {
+    var fraction: Double
+    var green = true
+    var body: some View {
+        GeometryReader { geometry in
+            ZStack(alignment: .leading) {
+                Rectangle().fill(.white)
+                HStack(spacing: 2) {
+                    ForEach(0..<max(0, Int((geometry.size.width - 5) / 9 * min(1, max(0, fraction)))), id: \.self) { _ in
+                        Rectangle().fill(LinearGradient(colors: green ? [Color(red: 0.61, green: 0.85, blue: 0.40), xpGreen, Color(red: 0.42, green: 0.73, blue: 0.28)] : [.cyan, xpBlue], startPoint: .top, endPoint: .bottom)).frame(width: 7)
+                    }
+                }.padding(3)
+            }.overlay(Rectangle().stroke(xpEdge))
+        }.frame(height: 16).accessibilityValue("\(Int(fraction * 100))%")
+    }
+}
+
+private struct ProgressStrip: View {
+    @EnvironmentObject var model: AppModel
+    var body: some View {
+        VStack(spacing: 9) {
+            if let state = model.state {
+                HStack(spacing: 12) {
+                    Image(systemName: state.phase == .paused ? "pause.circle.fill" : state.phase == .failed ? "exclamationmark.triangle.fill" : "externaldrive.fill").foregroundStyle(state.phase == .failed ? .orange : xpBlue).frame(width: 22)
+                    Text(model.phaseTitle).frame(width: 110, alignment: .leading).lineLimit(1)
+                    XPProgress(fraction: state.fraction)
+                    Text("\(formattedBytes(state.offset)) / \(formattedBytes(state.total))").font(.system(size: 11, design: .monospaced)).frame(width: 180, alignment: .trailing)
+                    Button { model.openLog() } label: { Image(systemName: "doc.text.magnifyingglass") }.buttonStyle(.plain).help(state.message).accessibilityLabel(model.t("log")).disabled(model.demoMode)
+                }
+            }
+            if let comparison = model.comparison {
+                HStack(spacing: 12) {
+                    Image(systemName: "rectangle.on.rectangle.slash").foregroundStyle(xpGreen).frame(width: 22)
+                    Text(model.t(model.comparisonRunning ? "matching" : comparison.phase == "complete" ? "complete" : ["failed", "error"].contains(comparison.phase) ? "failed" : "paused")).frame(width: 110, alignment: .leading).lineLimit(1)
+                    XPProgress(fraction: comparison.total > 0 ? Double(comparison.checked) / Double(comparison.total) : 0)
+                    Text("\(comparison.checked.formatted()) / \(comparison.total.formatted())").font(.system(size: 11, design: .monospaced)).frame(width: 180, alignment: .trailing)
+                    Image(systemName: comparison.sourceErrors + comparison.readErrors > 0 ? "exclamationmark.triangle" : "checkmark.shield").help(comparison.message.isEmpty ? model.t(comparison.sourceErrors + comparison.readErrors > 0 ? "tip_catalog_errors" : "tip_compare") : comparison.message)
+                }
+            }
+        }.font(.custom(model.language.fontName, size: 12)).padding(.horizontal, 18).padding(.vertical, 12).background(Color(red: 0.96, green: 0.97, blue: 0.99)).overlay(alignment: .bottom) { Rectangle().fill(xpEdge.opacity(0.35)).frame(height: 1) }
+    }
+}
+
+private struct ResultsView: View {
+    @EnvironmentObject var model: AppModel
+    var body: some View {
+        VStack(spacing: 0) {
+            if model.job != nil { ProgressStrip() }
+            HStack(spacing: 8) {
+                ForEach([MediaKind.all, .photo, .video, .fragment], id: \.self) { kind in
+                    Button { model.mediaFilter = kind; model.limit = 120 } label: {
+                        Image(systemName: kind == .all ? "square.grid.2x2" : kind == .photo ? "photo" : kind == .video ? "film" : "puzzlepiece.extension").frame(width: 20, height: 18)
+                    }.buttonStyle(XPButtonStyle(selected: model.mediaFilter == kind)).help(model.t(kind == .all ? "all" : kind == .photo ? "photo" : kind == .video ? "video" : "fragments")).accessibilityLabel(model.t(kind == .all ? "all" : kind == .photo ? "photo" : kind == .video ? "video" : "fragments"))
+                }
+                Spacer()
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                    TextField(model.t("search"), text: $model.search).textFieldStyle(.plain)
+                }.padding(7).frame(width: 200).background(.white).overlay(Rectangle().stroke(xpEdge.opacity(0.6)))
+            }.padding(13).background(xpCream.opacity(0.6))
+            if model.filteredItems.isEmpty {
+                VStack(spacing: 16) {
+                    Image(systemName: model.indexing ? "hourglass" : "photo.on.rectangle.angled").font(.system(size: 50, weight: .light)).foregroundStyle(xpBlue.opacity(0.55))
+                    Text(model.t(model.indexing ? "indexing" : "empty")).foregroundStyle(.secondary)
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 156), spacing: 18)], spacing: 20) {
+                        ForEach(Array(model.filteredItems.prefix(model.limit))) { item in MediaTile(item: item) }
+                    }.padding(18)
+                    if model.filteredItems.count > model.limit {
+                        Button { model.limit += 120 } label: { Label(model.t("more"), systemImage: "plus") }.buttonStyle(XPButtonStyle()).padding(.bottom, 22)
+                    }
+                }.background(.white)
+            }
+        }
+    }
+}
+
+private final class ThumbnailCache: @unchecked Sendable {
+    static let shared = ThumbnailCache()
+    let cache = NSCache<NSString, NSImage>()
+    init() { cache.countLimit = 350 }
+    func image(for item: RecoveredMedia) async -> NSImage? {
+        let key = "\(item.url.path):\(item.size):\(item.modified.timeIntervalSince1970)"
+        if let cached = cache.object(forKey: key as NSString) { return cached }
+        return await withCheckedContinuation { continuation in
+            let request = QLThumbnailGenerator.Request(fileAt: item.url, size: CGSize(width: 340, height: 250), scale: 1, representationTypes: .thumbnail)
+            QLThumbnailGenerator.shared.generateBestRepresentation(for: request) { result, _ in
+                let image = result?.nsImage
+                if let image { self.cache.setObject(image, forKey: key as NSString) }
+                continuation.resume(returning: image)
+            }
+        }
+    }
+}
+
+@MainActor private final class TilePreview: ObservableObject {
+    @Published var thumbnail: NSImage?
+    @Published var loaded = false
+    func load(_ item: RecoveredMedia) async { thumbnail = await ThumbnailCache.shared.image(for: item); loaded = true }
+}
+
+private struct MediaTile: View {
+    @EnvironmentObject var model: AppModel
+    let item: RecoveredMedia
+    @StateObject private var preview = TilePreview()
+    private var status: String { model.matchStatus(item) }
+    private var statusIcon: String { status == "existing" ? "checkmark.seal.fill" : status == "unmatched" ? "magnifyingglass" : status == "error" ? "exclamationmark.triangle.fill" : "hourglass" }
+    private var tooltip: String {
+        let key = status == "existing" ? "tip_existing" : status == "unmatched" ? "tip_unmatched" : "tip_pending"
+        return model.t(key) + (status == "existing" ? "\n" + (model.match(for: item)?.original ?? "") : "")
+    }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Button { NSWorkspace.shared.open(item.url) } label: {
+                ZStack(alignment: .bottomTrailing) {
+                    Rectangle().fill(Color(red: 0.94, green: 0.95, blue: 0.96))
+                    if let thumbnail = preview.thumbnail {
+                        GeometryReader { geometry in Image(nsImage: thumbnail).resizable().scaledToFit().frame(width: geometry.size.width, height: geometry.size.height) }
+                    } else {
+                        Image(systemName: item.kind == .video ? "film" : "photo").font(.system(size: 35, weight: .light)).foregroundStyle(xpEdge)
+                    }
+                    if item.kind == .video { Image(systemName: "play.fill").font(.system(size: 11)).foregroundStyle(.white).padding(8).background(.black.opacity(0.65)).padding(5) }
+                    if item.isBroken { Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(xpGold).padding(5).background(.white.opacity(0.9)).padding(5) }
+                }.aspectRatio(4/3, contentMode: .fit).clipped().padding(4).background(.white).overlay(Rectangle().stroke(xpEdge.opacity(0.55))).shadow(color: .black.opacity(0.12), radius: 0, x: 2, y: 2)
+            }.buttonStyle(.plain).help(model.t("tip_preview"))
+            HStack(spacing: 6) {
+                Image(systemName: statusIcon).foregroundStyle(status == "existing" ? xpGreen : xpBlue).help(tooltip).accessibilityLabel(model.t(status == "error" ? "error" : status))
+                Text(item.name).lineLimit(1).truncationMode(.middle)
+            }.font(.custom(model.language.fontName, size: 12))
+            HStack { Text(item.url.pathExtension.uppercased()); Spacer(); Text(formattedBytes(item.size)) }.font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary)
+        }
+        .task(id: "\(item.id):\(item.size):\(item.modified.timeIntervalSince1970)") { await preview.load(item) }
+        .contextMenu {
+            Button(model.t("files")) { NSWorkspace.shared.open(item.url) }
+            Button(model.t("reveal")) { NSWorkspace.shared.activateFileViewerSelecting([item.url]) }
+            if let original = model.match(for: item)?.original, status == "existing", !original.isEmpty {
+                Button(model.t("original_reveal")) { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: original)]) }
+            }
+        }
+    }
+}
+
+private struct HistoryView: View {
+    @EnvironmentObject var model: AppModel
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 1) {
+                ForEach(model.recentJobs, id: \.id) { job in
+                    Button { model.selectJob(job) } label: {
+                        HStack(spacing: 15) {
+                            Image(systemName: "externaldrive.fill").font(.system(size: 29)).foregroundStyle(xpGold)
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(job.source.name)
+                                Text(job.createdAt.formatted(date: .numeric, time: .shortened)).font(.system(size: 12)).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if let state = try? JobFiles.read(RecoveryState.self, from: job.stateURL) {
+                                Text(model.t(state.phase == .completed ? "complete" : state.phase.rawValue)).font(.custom(model.language.fontName, size: 12))
+                            }
+                            Image(systemName: "folder.fill").foregroundStyle(xpGold)
+                        }.padding(18).background(model.job?.id == job.id ? xpBlue.opacity(0.08) : .white)
+                    }.buttonStyle(.plain).help(job.jobPath).disabled(model.busy || model.comparisonRunning)
+                    Divider()
+                }
+                if model.recentJobs.isEmpty { Image(systemName: "clock.arrow.circlepath").font(.system(size: 48, weight: .light)).foregroundStyle(xpEdge).padding(80) }
+            }
+        }
+    }
+}
+
+private struct StatusBar: View {
+    @EnvironmentObject var model: AppModel
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: model.state?.phase == .paused ? "pause.fill" : "externaldrive").foregroundStyle(xpBlue)
+            Text(model.phaseTitle).lineLimit(1)
+            Divider().frame(height: 16)
+            Text(model.filteredItems.count.formatted())
+            Spacer()
+            Text(formattedBytes(model.index.bytes)).font(.system(size: 11, design: .monospaced))
+            Divider().frame(height: 16)
+            Image(systemName: "lock.fill").foregroundStyle(xpGreen).help(model.t("tip_source"))
+            Text(model.t("read_only"))
+        }.font(.custom(model.language.fontName, size: 12)).padding(.horizontal, 13).frame(height: 29)
+        .background(xpCream).overlay(alignment: .top) { Rectangle().fill(xpEdge.opacity(0.5)).frame(height: 1) }
+    }
+}

@@ -1,0 +1,33 @@
+#!/bin/zsh
+set -euo pipefail
+cd "${0:A:h}"
+mkdir -p build artifacts
+if [[ ! -d vendor/testdisk-7.2 ]]; then
+  /usr/bin/shasum -a 256 -c vendor/SHA256SUMS
+  tar -xjf vendor/testdisk-7.2.tar.bz2 -C vendor
+fi
+/usr/bin/python3 patch_engine.py
+if [[ ! -f vendor/testdisk-7.2/Makefile ]]; then
+  (cd vendor/testdisk-7.2 && ./configure --quiet --without-ncurses --disable-qt --without-ext2fs --without-ntfs --without-ntfs3g --without-ewf --without-reiserfs --without-jpeg --disable-dependency-tracking > ../../build/configure.log 2>&1)
+fi
+make -C vendor/testdisk-7.2/src -j 4 photorec > build/engine-build.log 2>&1
+app="$PWD/artifacts/拾光恢復.app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/engine" "$app/Contents/Resources/Licenses"
+cp vendor/testdisk-7.2/src/photorec "$app/Contents/Resources/engine/photorec"
+cp vendor/testdisk-7.2/COPYING "$app/Contents/Resources/Licenses/PhotoRec-GPL.txt"
+cp vendor/testdisk-7.2.tar.bz2 "$app/Contents/Resources/Licenses/"
+cp patch_engine.py "$app/Contents/Resources/Licenses/"
+cp THIRD_PARTY.md "$app/Contents/Resources/Licenses/"
+cp 使用說明.txt "$app/Contents/Resources/使用說明.txt"
+cp Scripts/compare_existing.py "$app/Contents/Resources/"
+cp Assets/guangdong-home-2000.png "$app/Contents/Resources/"
+mkdir -p "$app/Contents/Resources/Localizations"
+cp Localizations/messages.json "$app/Contents/Resources/Localizations/"
+/usr/bin/swiftc -O -swift-version 5 -target arm64-apple-macosx14.0 Sources/Core.swift Sources/Worker.swift -o "$app/Contents/MacOS/RecoveryWorker"
+/usr/bin/swiftc -O -swift-version 5 -target arm64-apple-macosx14.0 -parse-as-library Sources/Core.swift Sources/Comparison.swift Sources/Localization.swift Sources/AppModel.swift Sources/App.swift -o "$app/Contents/MacOS/ShiguangRecovery"
+/usr/bin/swift Scripts/MakeIcon.swift "$app/Contents/Resources/AppIcon.icns"
+cp Info.plist "$app/Contents/Info.plist"
+/usr/bin/codesign --force --sign - "$app/Contents/Resources/engine/photorec"
+/usr/bin/codesign --force --sign - "$app/Contents/MacOS/RecoveryWorker"
+/usr/bin/codesign --force --sign - "$app"
+print "Built: $app"
