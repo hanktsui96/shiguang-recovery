@@ -278,7 +278,7 @@ enum JobPhase: String, Codable {
     }
 }
 
-struct RecoveryState: Codable {
+struct RecoveryState: Codable, Equatable {
     var phase: JobPhase
     var message: String
     var updatedAt: Date = Date()

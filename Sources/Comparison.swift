@@ -34,6 +34,11 @@ struct ComparisonSnapshot: Decodable {
     var unmatched: Int
     var pending: Int
     var files: [String: FileComparison]
+    var sourceMapped: Int? = nil
+    var sourceMappingErrors: Int? = nil
+    var embeddedChecked: Int? = nil
+    var embeddedTotal: Int? = nil
+    var embeddedExisting: Int? = nil
 
     func record(for item: RecoveredMedia) -> FileComparison? {
         guard let result = files[item.id], result.valid(for: item) else { return nil }

@@ -8,9 +8,11 @@ Apple Silicon, macOS 14+. Existing-file comparison needs `/usr/bin/python3` from
 
 Choose a source and a destination on another physical drive. The source is opened read only. Pause and wait for the paused state before disconnecting it. Resume is explicit, never automatic. PhotoRec carving can mix existing and deleted files and usually cannot restore original names or directories.
 
-After pausing, compare the source's current media inventory. **Hide existing** only hides complete-content SHA-256 matches. Size and sample hashes only prune candidates. Pending and unreadable items remain visible. “No match” is not proof of deletion. Filtering does not delete recovered output. Encrypted sources and APFS containers spanning physical drives are not supported.
+After pausing, compare the source's current media inventory. **Hide existing** first checks complete-file SHA-256, then checks complete recovered content against a corresponding data range within an existing file. The latter applies to read-only, unencrypted APFS on a single physical store; physical overlap, size and samples only identify candidates and never confirm a match. Pending and unreadable items remain visible. “No match” is not proof of deletion. Filtering does not delete recovered output. Encrypted sources and APFS containers spanning physical drives are not supported.
 
-30 language choices include Traditional Chinese, Traditional Cantonese Chinese, Simplified Chinese, Simplified Cantonese Chinese, Japanese, English, French, Thai and Hindi. Seven base languages include interface/help translations; two simplified choices use script conversion. Additional packs cover core labels with English help fallback and need community review. Four optional “Mars text” styles decorate titles/navigation while critical controls remain readable. Tibetan is a future community-review candidate.
+Year filters and oldest-first sorting use dates recorded inside images, not deletion dates; camera clocks may be wrong. Unknown dates are retained by default.
+
+30 language choices include Traditional Chinese, Traditional Cantonese Chinese, Simplified Chinese, Simplified Cantonese Chinese, Japanese, English, French, Thai and Hindi. Seven base languages include interface/help translations; two simplified choices use script conversion. New 1.1.1 prompts are mainly available in Traditional Chinese, Cantonese, English and Japanese; missing text falls back to English. Additional packs cover core labels with English help fallback and need community review. Four optional “Mars text” styles decorate titles/navigation while critical controls remain readable. Tibetan is a future community-review candidate.
 
 <details><summary><strong>Verify it yourself</strong></summary>
 

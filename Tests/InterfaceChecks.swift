@@ -28,6 +28,21 @@ import Foundation
         precondition(model.filteredItems.count == 1)
         model.index.items[0].size += 1
         precondition(model.filteredItems.isEmpty, "A changed recovered file must be re-compared")
+        model.existingFilter = .exclude
+        model.photoCatalog.files[items[1].id] = PhotoFacts(size: 1000, modified: date.timeIntervalSince1970, width: 640, height: 480, date: "2015-03-10", dateSource: "Exif.DateTimeOriginal")
+        model.photoCatalog.files[items[3].id] = PhotoFacts(size: 1000, modified: date.timeIntervalSince1970, width: 640, height: 480, date: "2011-03-10", dateSource: "Exif.DateTimeOriginal")
+        precondition(model.photoYears == [2011, 2015])
+        precondition(model.filteredItems.first?.id == items[3].id, "Camera date order must precede recovery timestamp order")
+        model.photoYear = 2015
+        precondition(model.filteredItems.map(\.id) == [items[1].id])
+        model.photoYear = 0
+        precondition(Set(model.filteredItems.map(\.id)) == Set([items[0].id, items[2].id]))
+        model.photoYear = nil
+        model.applyPhotoYearRange(2012, 2020)
+        precondition(Set(model.filteredItems.map(\.id)) == Set([items[0].id, items[1].id, items[2].id]), "Unknown dates must be retained by default")
+        model.includeUnknownDates = false
+        precondition(model.filteredItems.map(\.id) == [items[1].id])
+        model.clearPhotoYearRange()
         model.chooseMartian(.cantoneseTraditional)
         precondition(model.language == .cantoneseTraditional && model.martianMode)
         model.chooseLanguage(.japanese)

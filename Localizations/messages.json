@@ -654,10 +654,10 @@
     "hi": "सभी संभावित फ़ाइलें"
   },
   "filter_unmatched": {
-    "zh-Hant": "未匹配",
-    "yue-Hant": "未對到",
-    "en": "No match",
-    "ja": "一致なし",
+    "zh-Hant": "刪除候選",
+    "yue-Hant": "刪除候選",
+    "en": "Deletion candidates",
+    "ja": "削除候補",
     "fr": "Sans correspondance",
     "th": "ไม่ตรงกัน",
     "hi": "मेल नहीं"
@@ -1270,5 +1270,86 @@
     "bn": "ঠিক আছে",
     "ta": "சரி",
     "ur": "ٹھیک ہے"
+  },
+  "all_years": {
+    "zh-Hant": "全部年份",
+    "yue-Hant": "全部年份",
+    "en": "All years",
+    "ja": "すべての年",
+    "fr": "Toutes les années",
+    "th": "ทุกปี",
+    "hi": "सभी वर्ष"
+  },
+  "unknown_date": {
+    "zh-Hant": "未知日期",
+    "yue-Hant": "未知日期",
+    "en": "Unknown date",
+    "ja": "日付不明",
+    "fr": "Date inconnue",
+    "th": "ไม่ทราบวันที่",
+    "hi": "तारीख अज्ञात"
+  },
+  "oldest_first": {
+    "zh-Hant": "較早優先",
+    "yue-Hant": "較早優先",
+    "en": "Oldest first",
+    "ja": "古い順",
+    "fr": "Les plus anciennes",
+    "th": "เก่าที่สุดก่อน",
+    "hi": "पुराने पहले"
+  },
+  "mapping": {
+    "zh-Hant": "核對現有磁區",
+    "yue-Hant": "核對現有磁區",
+    "en": "Mapping live files",
+    "ja": "既存領域を確認",
+    "fr": "Analyse des blocs",
+    "th": "ตรวจสอบพื้นที่ไฟล์",
+    "hi": "मौजूदा क्षेत्र की जाँच"
+  },
+  "embedded": {
+    "zh-Hant": "排除現有影像",
+    "yue-Hant": "排除現有影像",
+    "en": "Checking image content",
+    "ja": "既存画像を照合",
+    "fr": "Images intégrées",
+    "th": "ตรวจสอบภาพฝังตัว",
+    "hi": "अंतर्निहित चित्र जाँच"
+  },
+  "tip_embedded": {
+    "zh-Hant": "完整影像資料仍留在來源的現有媒體檔案內；不代表原始相片檔案仍在。只隱藏顯示，所有恢復檔均保留。",
+    "yue-Hant": "完整內容相同嘅影像仍喺來源現有媒體檔案入面，可能係 RAW／TIFF 預覽。只隱藏顯示，唔會刪恢復檔。",
+    "en": "The complete image bytes still remain inside a current source media file. This does not prove the original photo file still exists. Hidden only; all recovered output is retained.",
+    "ja": "同じ画像全体が既存メディア内にあります（RAW/TIFFのプレビューなど）。表示だけを隠し、復元ファイルは残します。"
+  },
+  "tip_photo_date": {
+    "zh-Hant": "依相片內記錄的日期分組，不是刪除日期。日期缺漏時不以恢復檔建立時間猜測；相片內日期也可能不準確。",
+    "yue-Hant": "按相片入面記錄嘅日期分組，唔係刪除日期。冇日期唔會用恢復檔建立時間估；相片入面嘅日期亦可能唔準。",
+    "en": "Groups by dates recorded inside the image, not deletion dates. Missing dates are not guessed from recovery file creation times. Camera metadata may be inaccurate.",
+    "ja": "画像内の日付で分類します。削除日ではありません。復元ファイルの作成時刻から推測せず、画像内の日付も正確とは限りません。"
+  },
+  "year_range": {
+    "zh-Hant": "年份範圍…",
+    "yue-Hant": "年份範圍…",
+    "en": "Year range…",
+    "ja": "年の範囲…"
+  },
+  "from_year": {
+    "zh-Hant": "起始年份",
+    "yue-Hant": "開始年份",
+    "en": "From year",
+    "ja": "開始年"
+  },
+  "to_year": {
+    "zh-Hant": "結束年份",
+    "yue-Hant": "結束年份",
+    "en": "To year",
+    "ja": "終了年"
+  },
+  "include_unknown_dates": {
+    "zh-Hant": "包含未知日期",
+    "yue-Hant": "包括未知日期",
+    "en": "Include unknown dates",
+    "ja": "日付不明も含む"
   }
 }

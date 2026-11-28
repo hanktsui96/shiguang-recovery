@@ -32,7 +32,7 @@ final class AppModel: ObservableObject {
     @Published var state: RecoveryState?
     @Published var index = MediaIndex(items: [], bytes: 0)
     @Published var recentJobs: [RecoveryConfig] = []
-    @Published var mediaFilter: MediaKind = .all
+    @Published var mediaFilter: MediaKind = .photo
     @Published var search = ""
     @Published var hideThumbnails = true
     @Published var limit = 120
@@ -43,6 +43,14 @@ final class AppModel: ObservableObject {
     @Published var existingFilter: ExistingFilter = .exclude
     @Published var comparison: ComparisonSnapshot?
     @Published var comparisonRunning = false
+    @Published var photoCatalog = PhotoCatalog()
+    @Published var cataloging = false
+    @Published var photoYear: Int?
+    @Published var photoYearStart: Int?
+    @Published var photoYearEnd: Int?
+    @Published var includeUnknownDates = true
+    @Published var yearRangeEditor = false
+    @Published var oldestFirst = true
     @Published var martianMode = UserDefaults.standard.bool(forKey: "martianMode") {
         didSet { UserDefaults.standard.set(martianMode, forKey: "martianMode") }
     }
@@ -50,6 +58,7 @@ final class AppModel: ObservableObject {
     private var comparisonProcess: Process?
     private var lastComparisonRead = Date.distantPast
     private var comparisonReading = false
+    private var lastCatalogSignature: String?
     private var lastIndexed = Date.distantPast
     private var launcher: Process?
     private var authorizing = false
@@ -67,9 +76,12 @@ final class AppModel: ObservableObject {
     func chooseMartian(_ value: MartianProfile) { language = value.language; martianMode = true }
     func match(for item: RecoveredMedia) -> FileComparison? { comparison?.record(for: item) }
     func matchStatus(_ item: RecoveredMedia) -> String { match(for: item)?.status ?? "pending" }
+    var photoYears: [Int] {
+        Array(Set(index.items.filter { $0.kind == .photo && !$0.isThumbnail && matchStatus($0) != "existing" }.compactMap { photoCatalog.facts(for: $0)?.year })).sorted()
+    }
     var comparisonCounts: (existing: Int, unmatched: Int, pending: Int) {
         var e = 0, u = 0, p = 0
-        for item in index.items where !hideThumbnails || !item.isThumbnail {
+        for item in index.items where (!hideThumbnails || !item.isThumbnail) && (mediaFilter == .all || item.kind == mediaFilter) {
             switch matchStatus(item) { case "existing": e += 1; case "unmatched": u += 1; default: p += 1 }
         }
         return (e, u, p)
@@ -79,7 +91,7 @@ final class AppModel: ObservableObject {
         return t(phase == .completed ? "complete" : phase.rawValue)
     }
     var filteredItems: [RecoveredMedia] {
-        index.items.filter { item in
+        let visible = index.items.filter { item in
             let status = matchStatus(item)
             let allowed: Bool
             switch existingFilter {
@@ -90,12 +102,32 @@ final class AppModel: ObservableObject {
             case .pending: allowed = status == "pending" || status == "error"
             }
             return allowed &&
+            (photoYear == nil || (item.kind == .photo && (photoYear == 0 ? photoCatalog.facts(for: item)?.year == nil : photoCatalog.facts(for: item)?.year == photoYear))) &&
+            acceptsPhotoYearRange(item) &&
             (mediaFilter == .all || item.kind == mediaFilter) &&
             (!hideThumbnails || !item.isThumbnail) &&
             (search.isEmpty || item.name.localizedCaseInsensitiveContains(search)) &&
             (job?.photos != false || item.kind != .photo) &&
             (job?.videos != false || item.kind != .video)
         }
+        guard oldestFirst && mediaFilter == .photo else { return visible }
+        return visible.sorted { a, b in
+            let da = photoCatalog.facts(for: a)?.date, db = photoCatalog.facts(for: b)?.date
+            if da != db { return (da ?? "9999") < (db ?? "9999") }
+            return a.modified != b.modified ? a.modified < b.modified : a.name.localizedStandardCompare(b.name) == .orderedAscending
+        }
+    }
+    func acceptsPhotoYearRange(_ item: RecoveredMedia) -> Bool {
+        guard let from = photoYearStart, let to = photoYearEnd else { return true }
+        guard item.kind == .photo else { return false }
+        guard let year = photoCatalog.facts(for: item)?.year else { return includeUnknownDates }
+        return year >= from && year <= to
+    }
+    func clearPhotoYearRange() { photoYear = nil; photoYearStart = nil; photoYearEnd = nil }
+    func applyPhotoYearRange(_ from: Int, _ to: Int) {
+        guard from >= 1900, to <= Calendar.current.component(.year, from: Date()) + 1, from <= to else { return }
+        photoYear = nil; photoYearStart = from; photoYearEnd = to
+        mediaFilter = .photo; limit = 120; yearRangeEditor = false
     }
     var canResume: Bool { job?.canResume == true && !busy && state?.phase != .completed }
     var canStart: Bool { !demoMode && !busy && !comparisonRunning && source != nil && (photos || videos) }
@@ -331,10 +363,10 @@ final class AppModel: ObservableObject {
                 fresh.message = job.canResume ? "上次掃描已中斷，進度檔仍在，可繼續掃描。" : "掃描程序未在執行。已找回的檔案仍在結果資料夾。"
             }
             let wasActive = state?.phase.active ?? false
-            state = fresh
+            if state != fresh { state = fresh }
             if wasActive && !fresh.phase.active { refreshIndex(force: true) }
         }
-        if forceIndex || Date().timeIntervalSince(lastIndexed) > (busy ? 6 : 20) { refreshIndex(force: forceIndex) }
+        if forceIndex || (busy && Date().timeIntervalSince(lastIndexed) > 6) { refreshIndex(force: forceIndex) }
     }
 
     func refreshIndex(force: Bool = false) {
@@ -344,7 +376,7 @@ final class AppModel: ObservableObject {
         let id = job.id
         Task {
             let updated = await Task.detached(priority: .utility) { MediaIndex.read(job.jobURL) }.value
-            if self.job?.id == id { index = updated }
+            if self.job?.id == id { index = updated; refreshPhotoCatalog() }
             indexing = false
         }
     }
@@ -361,6 +393,9 @@ final class AppModel: ObservableObject {
         limit = 120
         launchingSince = nil
         comparison = nil
+        photoCatalog = PhotoCatalog.read(config.jobURL)
+        clearPhotoYearRange()
+        lastCatalogSignature = nil
         lastComparisonRead = .distantPast
         poll(forceIndex: true)
     }
@@ -373,6 +408,9 @@ final class AppModel: ObservableObject {
         imageSource = nil
         selectedDiskID = nil
         comparison = nil
+        photoCatalog = PhotoCatalog()
+        clearPhotoYearRange()
+        lastCatalogSignature = nil
         section = .scan
     }
 
@@ -424,7 +462,11 @@ final class AppModel: ObservableObject {
         let id = job.id
         Task {
             let result = await Task.detached(priority: .utility) { (ComparisonFiles.read(job.jobURL), ComparisonFiles.running(job.jobURL)) }.value
-            if self.job?.id == id { comparison = result.0; comparisonRunning = result.1 }
+            if self.job?.id == id {
+                if comparison?.updated != result.0?.updated { comparison = result.0 }
+                if comparisonRunning != result.1 { comparisonRunning = result.1 }
+                refreshPhotoCatalog()
+            }
             comparisonReading = false
         }
     }
@@ -432,7 +474,7 @@ final class AppModel: ObservableObject {
     func startComparison() {
         guard !busy, let job, job.source.isDevice else { return }
         if ComparisonFiles.running(job.jobURL) { lastComparisonRead = .distantPast; pollComparison(); return }
-        guard let script = Bundle.main.url(forResource: "compare_existing", withExtension: "py") else { error = "compare_existing.py"; return }
+        guard let script = Bundle.main.url(forResource: "compare_embedded", withExtension: "py") else { error = "compare_embedded.py"; return }
         do {
             let stop = job.jobURL.appendingPathComponent("停止檔案比對")
             if FileManager.default.fileExists(atPath: stop.path) { try FileManager.default.removeItem(at: stop) }
@@ -446,9 +488,13 @@ final class AppModel: ObservableObject {
             process.standardOutput = handle
             process.standardError = handle
             process.standardInput = FileHandle.nullDevice
-            process.terminationHandler = { [weak self] _ in
+            process.terminationHandler = { [weak self] result in
                 try? handle.close()
-                Task { @MainActor in self?.lastComparisonRead = .distantPast; self?.pollComparison() }
+                let failure: String? = result.terminationStatus == 0 ? nil : (try? String(contentsOf: log, encoding: .utf8)).map { String($0.suffix(1200)) }
+                Task { @MainActor in
+                    self?.lastComparisonRead = .distantPast; self?.pollComparison()
+                    if let failure, !failure.isEmpty { self?.error = failure }
+                }
             }
             comparisonProcess = process
             try process.run()
@@ -462,6 +508,20 @@ final class AppModel: ObservableObject {
         guard let job else { return }
         do { try ComparisonFiles.stop(job.jobURL) }
         catch { self.error = error.localizedDescription }
+    }
+    func refreshPhotoCatalog() {
+        guard !demoMode, !cataloging, !busy, !comparisonRunning, comparison?.phase == "complete", let job else { return }
+        let items = index.items.filter { $0.kind == .photo && !$0.isThumbnail && matchStatus($0) != "existing" }
+        let signature = "\(job.id):\(items.count):\(comparison?.updated ?? 0)"
+        guard lastCatalogSignature != signature else { return }
+        lastCatalogSignature = signature
+        cataloging = true
+        let cache = photoCatalog, id = job.id
+        Task {
+            let updated = await Task.detached(priority: .utility) { PhotoCatalog.build(items, job: job.jobURL, cached: cache) }.value
+            if self.job?.id == id { photoCatalog = updated }
+            cataloging = false
+        }
     }
     func openLog() {
         if let job {

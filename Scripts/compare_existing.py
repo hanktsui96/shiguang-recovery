@@ -148,10 +148,14 @@ class Comparator:
                  'sourceCount': self.source_count, 'sourceErrors': self.source_errors, 'readErrors': self.read_errors,
                  'catalogComplete': self.catalog_complete, 'bytesRead': self.bytes_read, 'total': self.total, 'checked': checked,
                  'existing': counts['existing'], 'unmatched': counts['unmatched'], 'pending': max(0, self.total - checked), 'files': files}
+        value.update(self.extra_snapshot())
         temp = self.job / ('.compare-' + uuid.uuid4().hex + '.tmp')
         with temp.open('w') as stream:
             json.dump(value, stream, ensure_ascii=False, separators=(',', ':'))
         os.replace(temp, self.job / SNAPSHOT)
+
+    def extra_snapshot(self):
+        return {}
 
     def check_roots(self):
         if not self.verify_readonly:

@@ -392,14 +392,21 @@ private struct ProgressStrip: View {
             if let comparison = model.comparison {
                 HStack(spacing: 12) {
                     Image(systemName: "rectangle.on.rectangle.slash").foregroundStyle(xpGreen).frame(width: 22)
-                    Text(model.t(model.comparisonRunning ? "matching" : comparison.phase == "complete" ? "complete" : ["failed", "error"].contains(comparison.phase) ? "failed" : "paused")).frame(width: 110, alignment: .leading).lineLimit(1)
-                    XPProgress(fraction: comparison.total > 0 ? Double(comparison.checked) / Double(comparison.total) : 0)
-                    Text("\(comparison.checked.formatted()) / \(comparison.total.formatted())").font(.system(size: 11, design: .monospaced)).frame(width: 180, alignment: .trailing)
+                    Text(model.t(model.comparisonRunning ? ["mapping", "embedded"].contains(comparison.phase) ? comparison.phase : "matching" : comparison.phase == "complete" ? "complete" : ["failed", "error"].contains(comparison.phase) ? "failed" : "paused")).frame(width: 110, alignment: .leading).lineLimit(1)
+                    XPProgress(fraction: fraction(comparison))
+                    Text(progress(comparison)).font(.system(size: 11, design: .monospaced)).frame(width: 180, alignment: .trailing)
                     Image(systemName: comparison.sourceErrors + comparison.readErrors > 0 ? "exclamationmark.triangle" : "checkmark.shield").help(comparison.message.isEmpty ? model.t(comparison.sourceErrors + comparison.readErrors > 0 ? "tip_catalog_errors" : "tip_compare") : comparison.message)
                 }
             }
         }.font(.custom(model.language.fontName, size: 12)).padding(.horizontal, 18).padding(.vertical, 12).background(Color(red: 0.96, green: 0.97, blue: 0.99)).overlay(alignment: .bottom) { Rectangle().fill(xpEdge.opacity(0.35)).frame(height: 1) }
     }
+    private func counts(_ c: ComparisonSnapshot) -> (Int, Int) {
+        if c.phase == "mapping" { return (c.sourceMapped ?? 0, c.sourceCount) }
+        if c.phase == "embedded" { return (c.embeddedChecked ?? 0, c.embeddedTotal ?? 0) }
+        return (c.checked, c.total)
+    }
+    private func fraction(_ c: ComparisonSnapshot) -> Double { let (a,b) = counts(c); return b > 0 ? Double(a) / Double(b) : 0 }
+    private func progress(_ c: ComparisonSnapshot) -> String { let (a,b) = counts(c); return "\(a.formatted()) / \(b.formatted())" }
 }
 
 private struct ResultsView: View {
@@ -409,11 +416,12 @@ private struct ResultsView: View {
             if model.job != nil { ProgressStrip() }
             HStack(spacing: 8) {
                 ForEach([MediaKind.all, .photo, .video, .fragment], id: \.self) { kind in
-                    Button { model.mediaFilter = kind; model.limit = 120 } label: {
+                    Button { model.mediaFilter = kind; if kind != .photo { model.clearPhotoYearRange() }; model.limit = 120 } label: {
                         Image(systemName: kind == .all ? "square.grid.2x2" : kind == .photo ? "photo" : kind == .video ? "film" : "puzzlepiece.extension").frame(width: 20, height: 18)
                     }.buttonStyle(XPButtonStyle(selected: model.mediaFilter == kind)).help(model.t(kind == .all ? "all" : kind == .photo ? "photo" : kind == .video ? "video" : "fragments")).accessibilityLabel(model.t(kind == .all ? "all" : kind == .photo ? "photo" : kind == .video ? "video" : "fragments"))
                 }
                 Spacer()
+                PhotoYearMenu()
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                     TextField(model.t("search"), text: $model.search).textFieldStyle(.plain)
@@ -435,6 +443,59 @@ private struct ResultsView: View {
                 }.background(.white)
             }
         }
+    }
+}
+
+private struct PhotoYearMenu: View {
+    @EnvironmentObject var model: AppModel
+    var body: some View {
+        Menu {
+            Button(model.t("all_years")) { model.clearPhotoYearRange(); model.limit = 120 }
+            Button(model.t("year_range")) { model.yearRangeEditor = true }
+            ForEach(model.photoYears, id: \.self) { year in
+                Button(String(year)) { model.clearPhotoYearRange(); model.photoYear = year; model.mediaFilter = .photo; model.limit = 120 }
+            }
+            Button(model.t("unknown_date")) { model.clearPhotoYearRange(); model.photoYear = 0; model.mediaFilter = .photo; model.limit = 120 }
+            Divider()
+            Toggle(model.t("oldest_first"), isOn: $model.oldestFirst)
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: model.cataloging ? "hourglass" : "calendar")
+                Text(label).lineLimit(1)
+            }
+        }.menuStyle(.borderlessButton).fixedSize().frame(maxWidth: 155).help(model.t("tip_photo_date"))
+            .popover(isPresented: $model.yearRangeEditor) { PhotoYearRangeEditor().environmentObject(model) }
+    }
+    private var label: String {
+        if let from = model.photoYearStart, let to = model.photoYearEnd { return "\(from)–\(to)" }
+        return model.photoYear.map { $0 == 0 ? model.t("unknown_date") : String($0) } ?? model.t("all_years")
+    }
+}
+
+@MainActor private final class YearRangeFields: ObservableObject {
+    @Published var from = ""
+    @Published var to = ""
+    var valid: Bool { guard let a = Int(from), let b = Int(to) else { return false }; return a >= 1900 && b <= Calendar.current.component(.year, from: Date()) + 1 && a <= b }
+}
+private struct PhotoYearRangeEditor: View {
+    @EnvironmentObject var model: AppModel
+    @StateObject private var fields = YearRangeFields()
+    var body: some View {
+        VStack(spacing: 15) {
+            HStack(spacing: 8) {
+                Image(systemName: "calendar").foregroundStyle(xpBlue)
+                TextField(model.t("from_year"), text: $fields.from).frame(width: 68)
+                Text("–")
+                TextField(model.t("to_year"), text: $fields.to).frame(width: 68)
+            }.textFieldStyle(.roundedBorder).font(.system(size: 16, design: .monospaced))
+            HStack {
+                Toggle(model.t("include_unknown_dates"), isOn: $model.includeUnknownDates).toggleStyle(.checkbox)
+                Spacer()
+                Button { if let from = Int(fields.from), let to = Int(fields.to) { model.applyPhotoYearRange(from, to) } } label: { Image(systemName: "checkmark").foregroundStyle(xpGreen) }
+                    .buttonStyle(XPButtonStyle()).disabled(!fields.valid).accessibilityLabel(model.t("ok"))
+            }
+        }.font(.custom(model.language.fontName, size: 13)).padding(18).frame(width: 275).background(xpCream)
+            .onAppear { fields.from = String(model.photoYearStart ?? model.photoYears.first ?? 1900); fields.to = String(model.photoYearEnd ?? model.photoYears.last ?? Calendar.current.component(.year, from: Date())) }
     }
 }
 
@@ -469,7 +530,7 @@ private struct MediaTile: View {
     private var status: String { model.matchStatus(item) }
     private var statusIcon: String { status == "existing" ? "checkmark.seal.fill" : status == "unmatched" ? "magnifyingglass" : status == "error" ? "exclamationmark.triangle.fill" : "hourglass" }
     private var tooltip: String {
-        let key = status == "existing" ? "tip_existing" : status == "unmatched" ? "tip_unmatched" : "tip_pending"
+        let key = status == "existing" ? (model.match(for: item)?.reason.hasPrefix("embedded_sha256:") == true ? "tip_embedded" : "tip_existing") : status == "unmatched" ? "tip_unmatched" : "tip_pending"
         return model.t(key) + (status == "existing" ? "\n" + (model.match(for: item)?.original ?? "") : "")
     }
     var body: some View {
@@ -490,7 +551,7 @@ private struct MediaTile: View {
                 Image(systemName: statusIcon).foregroundStyle(status == "existing" ? xpGreen : xpBlue).help(tooltip).accessibilityLabel(model.t(status == "error" ? "error" : status))
                 Text(item.name).lineLimit(1).truncationMode(.middle)
             }.font(.custom(model.language.fontName, size: 12))
-            HStack { Text(item.url.pathExtension.uppercased()); Spacer(); Text(formattedBytes(item.size)) }.font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary)
+            HStack { Text(model.photoCatalog.facts(for: item)?.date ?? item.url.pathExtension.uppercased()); Spacer(); Text(formattedBytes(item.size)) }.font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary).help(model.t("tip_photo_date"))
         }
         .task(id: "\(item.id):\(item.size):\(item.modified.timeIntervalSince1970)") { await preview.load(item) }
         .contextMenu {
