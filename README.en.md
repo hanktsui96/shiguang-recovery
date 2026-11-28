@@ -2,7 +2,7 @@
 
 [繁體中文](README.md) · [Downloads](https://github.com/hanktsui96/shiguang-recovery/releases)
 
-An open-source, local photo and video recovery app for macOS. Its icon-first interface draws on Guangdong family homes around the millennium and Windows XP. Explanations live in hover help.
+An open-source photo and video recovery app for macOS. Data is processed locally.
 
 Apple Silicon, macOS 14+. Existing-file comparison needs `/usr/bin/python3` from Apple Command Line Tools. Releases are ad-hoc signed, not Apple-notarized. Build with `./build.sh`; run synthetic checks with `./Scripts/check.sh`.
 
@@ -12,7 +12,7 @@ After pausing, compare the source's current media inventory. **Hide existing** f
 
 Year filters and oldest-first sorting use dates recorded inside images, not deletion dates; camera clocks may be wrong. Unknown dates are retained by default.
 
-30 language choices include Traditional Chinese, Traditional Cantonese Chinese, Simplified Chinese, Simplified Cantonese Chinese, Japanese, English, French, Thai and Hindi. Seven base languages include interface/help translations; two simplified choices use script conversion. New 1.1.1 prompts are mainly available in Traditional Chinese, Cantonese, English and Japanese; missing text falls back to English. Additional packs cover core labels with English help fallback and need community review. Four optional “Mars text” styles decorate titles/navigation while critical controls remain readable. Tibetan is a future community-review candidate.
+30 language choices and optional Mars display styles. Some help text falls back to English.
 
 <details><summary><strong>Verify it yourself</strong></summary>
 
