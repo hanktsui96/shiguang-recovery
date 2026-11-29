@@ -165,8 +165,7 @@ enum DiskInventory {
         return try physicalDevices(volume: root.path)
     }
 
-    // An elevated worker can inspect the kernel mount table without opening
-    // the user's output directory before it has dropped privileges.
+    // Independently identify the mounted output before unmounting a source.
     static func mountedPhysicalDevices(containing path: URL) throws -> Set<String> {
         var entries: UnsafeMutablePointer<statfs>?
         let count = getmntinfo(&entries, MNT_NOWAIT)
@@ -312,8 +311,8 @@ final class ScanStorage {
     }
     private var descriptors: [Int32] = []
 
-    static func plan(source: RecoverySource, destination: URL, elevated: Bool = false, comparing: Bool = false) throws -> Plan {
-        let output = try elevated ? DiskInventory.mountedPhysicalDevices(containing: destination) : DiskInventory.physicalDevices(for: destination)
+    static func plan(source: RecoverySource, destination: URL, comparing: Bool = false) throws -> Plan {
+        let output = try DiskInventory.physicalDevices(for: destination)
         var modes = Dictionary(uniqueKeysWithValues: output.map { ("store-" + $0, LOCK_SH) })
         if let disk = source.disk {
             guard !output.contains(disk.device) else { throw RecoveryError("請把恢復結果儲存到另一顆實體磁碟。") }
@@ -448,24 +447,13 @@ enum JobFiles {
         try supportURL(ownerUID: config.ownerUID).appendingPathComponent("Locks/\(config.id).lock")
     }
 
-    static func launchConfig(_ config: RecoveryConfig, prepareDiskLocks: Bool = true) throws -> URL {
-        let support = try supportURL(ownerUID: config.ownerUID)
-        let fm = FileManager.default
-        for dir in ["Launch", "Locks"] {
-            try fm.createDirectory(at: support.appendingPathComponent(dir, isDirectory: true), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        }
-        if prepareDiskLocks, let expected = config.source.disk {
-            let live = try DiskInventory.resolve(expected)
-            let plan = try ScanStorage.plan(source: RecoverySource(disk: live), destination: config.jobURL)
-            try ScanStorage.prepare(plan, owner: config.ownerUID)
-        }
+    static func prepareLock(_ config: RecoveryConfig) throws {
         let lock = try lockURL(config)
-        let fd = open(lock.path, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
+        try FileManager.default.createDirectory(at: lock.deletingLastPathComponent(), withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        let fd = open(lock.path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw RecoveryError("無法建立本機工作鎖。") }
         close(fd)
-        let url = support.appendingPathComponent("Launch/\(config.id).json")
-        try write(config, to: url)
-        return url
     }
 
     static func isRunning(_ job: URL) -> Bool {
@@ -589,7 +577,7 @@ enum JobFiles {
         try FileManager.default.createDirectory(at: job, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let config = RecoveryConfig(id: id, createdAt: Date(), ownerUID: getuid(), source: checked, jobPath: job.path, photos: photos, videos: videos, keepBroken: keepBroken)
         try write(config, to: config.configURL)
-        _ = try launchConfig(config, prepareDiskLocks: false)
+        try prepareLock(config)
         try write(RecoveryState(phase: .preparing, message: "準備掃描；來源只會以唯讀方式開啟。", total: checked.size), to: config.stateURL)
         return config
     }
@@ -603,8 +591,8 @@ enum JobFiles {
         guard configURL.standardizedFileURL.path == config.configURL.path || configURL.standardizedFileURL.path == bootstrap.path else { throw RecoveryError("工作設定路徑不符。") }
         var st = stat()
         guard lstat(configURL.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_uid == config.ownerUID else { throw RecoveryError("工作設定的擁有者或權限不符。") }
-        // Elevated startup reads only this internal bootstrap. All removable
-        // volume access and output validation happen after permanent uid drop.
+        // Older jobs may still have an internal bootstrap. Check the canonical
+        // output as the job owner before starting any work.
         if geteuid() != 0 {
             guard job.path == job.resolvingSymlinksInPath().standardizedFileURL.path,
                   lstat(job.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR, st.st_uid == config.ownerUID,
@@ -670,5 +658,3 @@ func formattedDuration(_ seconds: Double) -> String {
     if value >= 60 { return "\(value / 60) 分 \(value % 60) 秒" }
     return "\(value) 秒"
 }
-
-func shellQuote(_ value: String) -> String { "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'" }

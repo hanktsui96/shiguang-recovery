@@ -1,13 +1,12 @@
 import Foundation
 import Darwin
 
-// This helper is elevated only for preflight/unmount and opening the source.
-// The worker opens one source O_RDONLY, permanently drops root, and passes
-// that already-open descriptor as PhotoRec's standard input (/dev/fd/0).
-// No privileged process touches recovered output on a removable volume.
+// The worker runs as the job owner. Physical sources arrive as a validated
+// read-only descriptor from the GUI over an inherited anonymous socket.
 final class RecoveryWorker {
     let config: RecoveryConfig
     let resume: Bool
+    let attachmentID: UInt64?
     var state: RecoveryState
     let engine: Process = Process()
     var engineStarted = false
@@ -33,9 +32,10 @@ final class RecoveryWorker {
     var reader: DispatchSourceRead?
     var workerSignalSources: [DispatchSourceSignal] = []
 
-    init(config: RecoveryConfig, resume: Bool) throws {
+    init(config: RecoveryConfig, resume: Bool, attachmentID: UInt64?) throws {
         self.config = config
         self.resume = resume
+        self.attachmentID = attachmentID
         guard let account = getpwuid(uid_t(config.ownerUID)) else { throw RecoveryError("找不到建立工作的使用者帳戶。") }
         ownerGID = account.pointee.pw_gid
         state = RecoveryState(phase: .preparing, message: "正在核對來源與儲存磁碟。", pid: getpid(), total: config.source.size)
@@ -59,61 +59,66 @@ final class RecoveryWorker {
     }
 
     func run() throws -> Never {
-        // The only privileged filesystem access is the internal bootstrap/lock
-        // and one external raw device. Never use an external cwd or shell log.
+        try dropPrivileges()
         if let expected = config.source.disk {
             let live = try DiskInventory.resolve(expected)
+            guard let id = attachmentID, try DiskAttachment(live).registryID == id else {
+                throw RecoveryError("請從程式開啟已選硬碟的唯讀工作。")
+            }
             sourceDisk = live
             let workerPath = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
             try DiskInventory.ensureDifferentDisk(source: live, destination: workerPath.deletingLastPathComponent())
         } else {
-            try dropPrivileges()
             _ = try config.source.checkedImageURL()
-            try DiskInventory.validateDestination(config.jobURL, source: config.source)
         }
+        let checkedSource = sourceDisk.map { RecoverySource(disk: $0) } ?? config.source
+        try DiskInventory.validateDestination(config.jobURL, source: checkedSource)
         let lockURL = try JobFiles.lockURL(config)
-        lockFD = open(lockURL.path, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
+        lockFD = open(lockURL.path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard lockFD >= 0, flock(lockFD, LOCK_EX | LOCK_NB) == 0 else { throw RecoveryError("這個恢復工作已在執行，不能重複啟動。") }
         hasLock = true
-        _ = fchown(lockFD, uid_t(config.ownerUID), ownerGID)
-        let checkedSource = sourceDisk.map { RecoverySource(disk: $0) } ?? config.source
-        let storage = try ScanStorage.plan(source: checkedSource, destination: config.jobURL, elevated: geteuid() == 0)
-        if geteuid() != 0 { try ScanStorage.prepare(storage, owner: config.ownerUID) }
+        let storage = try ScanStorage.plan(source: checkedSource, destination: config.jobURL)
+        if sourceDisk != nil, try DiskInventory.mountedPhysicalDevices(containing: config.jobURL) != storage.output {
+            throw RecoveryError("儲存磁碟的身分已改變，請重新選擇。")
+        }
+        try ScanStorage.prepare(storage, owner: config.ownerUID)
         storageLease = try ScanStorage(storage, owner: config.ownerUID)
-        let sourcePath: String
         if let live = sourceDisk {
-            guard geteuid() == 0 else { throw RecoveryError("實體硬碟掃描需要 macOS 管理員授權。請在程式中按開始掃描。") }
-            let mounted = live.volumes.filter { $0.mountPoint != nil }
-            if !mounted.isEmpty {
-                // A privacy denial must leave a mounted volume accessible. Some
-                // drivers require unmounting before even a read-only open.
-                let probe = open(live.rawPath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-                if probe >= 0 { close(probe) }
-                else if errno == EPERM || errno == EACCES { throw RawDiskAccessDenied() }
-                else if errno != EBUSY { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-            }
-            mountedVolumes = mounted
+            let attachment = try DiskAttachment(live)
+            guard attachment.registryID == attachmentID else { throw RecoveryError(DiskAttachment.changed) }
+            var handle = try DiskAccessChannel.request(on: STDIN_FILENO)
+            // A system prompt can remain open while the user disconnects a disk.
+            let beforeUnmount = try DiskInventory.resolve(live)
+            guard try DiskAttachment(beforeUnmount) == attachment else { throw RecoveryError(DiskAttachment.changed) }
+            try attachment.check(handle)
+            mountedVolumes = beforeUnmount.volumes.filter { $0.mountPoint != nil }
             let unmount = try Commands.run("/usr/sbin/diskutil", ["unmountDisk", "/dev/\(live.device)"])
             guard unmount.status == 0 else {
-                throw RecoveryError("無法卸載來源硬碟。請關閉正在使用這顆硬碟的 Finder 視窗或程式後再試。\n\(unmount.text.prefix(250))")
+                throw RecoveryError("無法卸載來源硬碟。請關閉正在使用這顆硬碟的視窗後再試。\n\(unmount.text.prefix(250))")
             }
-            for volume in live.volumes {
-                let info = try DiskInventory.info(volume.device)
-                guard (info["MountPoint"] as? String ?? "").isEmpty else { throw RecoveryError("來源仍在掛載中，已取消掃描。") }
+            try attachment.check()
+            let unmounted = try DiskInventory.resolve(live)
+            guard try DiskAttachment(unmounted) == attachment, unmounted.volumes.allSatisfy({ $0.mountPoint == nil }) else {
+                throw RecoveryError("來源連線已變更或仍在掛載中。")
             }
-            sourcePath = live.rawPath
+            // A whole-disk filesystem can revoke existing raw descriptors on
+            // mount or unmount. Reopen only after rechecking the same attachment.
+            if let first = handle, sg_matches_raw_disk(first.fileDescriptor, attachment.rawPath, attachment.size, attachment.blockSize) != 1 {
+                handle = nil
+            }
+            if handle == nil { handle = try DiskAccessChannel.request(on: STDIN_FILENO) }
+            guard let handle else { throw RecoveryError("硬碟正在使用中，請稍後再試。") }
+            try attachment.check(handle)
+            sourceHandle = handle
+            // Do not leave fd 0 vacant before launching the engine.
+            let empty = FileHandle.nullDevice
+            guard dup2(empty.fileDescriptor, STDIN_FILENO) >= 0 else { throw POSIXError(.EBADF) }
         } else {
-            sourcePath = try config.source.checkedImageURL().path
+            let sourcePath = try config.source.checkedImageURL().path
+            let fd = open(sourcePath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+            guard fd >= 0 else { throw RecoveryError("無法以唯讀方式開啟來源：\(String(cString: strerror(errno)))") }
+            sourceHandle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         }
-        let sourceFD = open(sourcePath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-        guard sourceFD >= 0 else {
-            let code = errno
-            if sourceDisk != nil && (code == EPERM || code == EACCES) { throw RawDiskAccessDenied() }
-            throw RecoveryError("無法以唯讀方式開啟來源：\(String(cString: strerror(code)))")
-        }
-        sourceHandle = FileHandle(fileDescriptor: sourceFD, closeOnDealloc: true)
-        try dropPrivileges()
-        // All output access is now under the original user, including preflight.
         try JobFiles.validateForWorker(config, configURL: config.configURL)
         guard try DiskInventory.physicalDevices(for: config.jobURL) == storage.output else {
             throw RecoveryError("儲存磁碟的身分已改變，請重新選擇。")
@@ -281,6 +286,7 @@ final class RecoveryWorker {
             // Verify that the device identifier still belongs to the same source
             // after a disconnect/reconnect before issuing any mount request.
             guard let expected = sourceDisk, let fresh = try? DiskInventory.resolve(expected),
+                  let attachmentID, (try? DiskAttachment(fresh).registryID) == attachmentID,
                   fresh.volumes.contains(where: { $0.device == v.device }) else { failed.append(v.name); continue }
             let mounted = try? Commands.run("/usr/sbin/diskutil", ["mount", "readOnly", "/dev/\(v.device)"])
             if mounted?.status != 0 { failed.append(v.name) }
@@ -330,7 +336,7 @@ final class RecoveryWorker {
         remountReadOnly()
         // A failed resume did not advance the engine. Its original state must
         // still be available when the UI records the reason under the job lock.
-        guard engineStarted || (!resume && !config.canResume) else { return }
+        guard engineStarted || (attachmentID == nil && !resume && !config.canResume) else { return }
         state.phase = .failed
         state.bytesPerSecond = 0
         state.message = error.localizedDescription
@@ -353,7 +359,10 @@ enum WorkerMain {
             let url = URL(fileURLWithPath: args[index + 1]).standardizedFileURL
             let config = try JobFiles.read(RecoveryConfig.self, from: url)
             try JobFiles.validateForWorker(config, configURL: url)
-            worker = try RecoveryWorker(config: config, resume: args.contains("--resume"))
+            let attachmentID = args.firstIndex(of: "--disk-attachment").flatMap { index in
+                args.indices.contains(index + 1) ? UInt64(args[index + 1]) : nil
+            }
+            worker = try RecoveryWorker(config: config, resume: args.contains("--resume"), attachmentID: attachmentID)
             try worker!.run()
         } catch {
             worker?.fail(error)

@@ -297,94 +297,79 @@ final class AppModel: ObservableObject {
         preparing = true
         Task {
             do {
-                let (outputLease, bootstrap) = try await Task.detached(priority: .userInitiated) {
+                let (outputLease, attachment) = try await Task.detached(priority: .userInitiated) {
                     let lease = try ScanStorage.outputLease(for: config.jobURL, owner: config.ownerUID)
-                    let path = config.source.isDevice ? try JobFiles.launchConfig(config) : nil
-                    return (lease, path)
+                    let attachment = try config.source.disk.map { try DiskAttachment(DiskInventory.resolve($0)) }
+                    return (lease, attachment)
                 }.value
                 if resume {
                     let flag = config.jobURL.appendingPathComponent("暫停請求")
                     if FileManager.default.fileExists(atPath: flag.path) { try FileManager.default.removeItem(at: flag) }
                 }
-                startWorker(config, resume: resume, outputLease: outputLease, bootstrap: bootstrap)
+                try startWorker(config, resume: resume, outputLease: outputLease, attachment: attachment)
             } catch { self.error = error.localizedDescription }
             preparing = false
         }
     }
 
-    private func startWorker(_ config: RecoveryConfig, resume: Bool, outputLease: ScanStorage, bootstrap: URL?) {
+    private func startWorker(_ config: RecoveryConfig, resume: Bool, outputLease: ScanStorage, attachment: DiskAttachment?) throws {
         let previous = try? JobFiles.read(RecoveryState.self, from: config.stateURL)
         let fallback = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent().appendingPathComponent("RecoveryWorker")
         let worker = Bundle.main.url(forAuxiliaryExecutable: "RecoveryWorker") ?? fallback
-        let diagnostic = "bundle=\(Bundle.main.bundleURL.path)\nexecutable=\(Bundle.main.executableURL?.path ?? "nil")\nworker=\(worker.path)\nsourceDevice=\(config.source.isDevice)\nresume=\(resume)\n"
-        try? Data(diagnostic.utf8).write(to: config.jobURL.appendingPathComponent("啟動診斷.txt"), options: .atomic)
+        let diagnostic = "worker=\(worker.path)\nsourceDevice=\(config.source.isDevice)\nresume=\(resume)\n"
+        let log = config.jobURL.appendingPathComponent("啟動診斷.txt")
+        try? Data(diagnostic.utf8).write(to: log, options: .atomic)
         guard FileManager.default.isExecutableFile(atPath: worker.path) else {
             failLaunch(config, previous: previous, "找不到可執行的掃描助手：\(worker.path)")
             return
         }
-        launchingSince = Date()
-        if let bootstrap {
+
+        let process = Process(), errors = Pipe()
+        process.executableURL = worker
+        var arguments = ["--config", config.configURL.path]
+        if resume { arguments.append("--resume") }
+        let channel = try attachment.map { _ in try DiskAccessChannel() }
+        defer { try? channel?.child.close() }
+        var accessTask: Task<String?, Never>?
+        if let attachment, let channel {
+            arguments += ["--disk-attachment", String(attachment.registryID)]
+            let sessions = DiskAccessSessions.shared
+            let socket = channel.parent
+            accessTask = Task.detached(priority: .userInitiated) {
+                sessions.serve(socket, attachment: attachment)
+            }
             authorizing = true
-            state?.phase = .authorizing
-            state?.message = "macOS 將要求管理員授權，以唯讀方式讀取來源硬碟。密碼只會交給系統。"
-            // Keep the authorization shell attached. macOS may reap background
-            // children when the short-lived authorization command returns.
-            // The system authorization shell must not touch removable volumes.
-            // The helper receives an internal bootstrap and drops uid before
-            // creating status, logs, or recovered output on the chosen drive.
-            let command = shellQuote(worker.path) + " --config " + shellQuote(bootstrap.path) + (resume ? " --resume" : "")
-            // Use a quoted AppleScript string and independently shell-quoted paths.
-            let literal = command.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
-            let script = "with timeout of 864000 seconds\ndo shell script \"\(literal)\" with administrator privileges with prompt \"拾光恢復需要唯讀掃描你選擇的外接硬碟，結果會儲存到另一顆磁碟。\"\nend timeout"
-            Task {
-                defer { withExtendedLifetime(outputLease) {} }
-                do {
-                    let result = try await Task.detached { try Commands.run("/usr/bin/osascript", ["-e", script]) }.value
-                    authorizing = false
-                    let reply = "\nAppleScript exit=\(result.status)\n\(result.text)\n"
-                    if let handle = try? FileHandle(forWritingTo: config.jobURL.appendingPathComponent("啟動診斷.txt")) {
-                        _ = try? handle.seekToEnd()
-                        try? handle.write(contentsOf: Data(reply.utf8))
-                        try? handle.close()
-                    }
-                    if result.status != 0, JobFiles.isRunning(config.jobURL) { poll(); return }
-                    guard result.status != 0 else { poll(forceIndex: true); return }
-                    let text: String
-                    if RawDiskAccessDenied.matches(result.text) {
-                        text = RawDiskAccessDenied.message
-                    } else if result.text.contains("(-128)") {
-                        text = "系統授權已取消，尚未開始讀取硬碟。"
-                    } else {
-                        text = "系統未允許啟動掃描：\(result.text.prefix(500))"
-                    }
-                    failLaunch(config, previous: previous, text)
-                } catch {
-                    authorizing = false
-                    failLaunch(config, previous: previous, "無法啟動系統授權：\(error.localizedDescription)")
-                }
-            }
+            state?.phase = sessions.contains(attachment) ? .preparing : .authorizing
+            state?.message = "正在開啟已選硬碟的唯讀存取。"
         } else {
-            let process = Process()
-            process.executableURL = worker
-            process.arguments = ["--config", config.configURL.path] + (resume ? ["--resume"] : [])
-            process.standardOutput = FileHandle.nullDevice
-            let errors = Pipe()
-            process.standardError = errors
-            process.standardInput = FileHandle.nullDevice
-            process.terminationHandler = { [weak self] child in
-                let message = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-                Task { @MainActor in
-                    defer { withExtendedLifetime(outputLease) {} }
-                    if child.terminationStatus != 0, !JobFiles.isRunning(config.jobURL) {
-                        self?.failLaunch(config, previous: previous, message.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "掃描助手未能完成。")
-                    } else { self?.poll(forceIndex: true) }
-                }
-            }
-            launcher = process
             state?.phase = .preparing
             state?.message = "正在開啟原始磁碟映像。"
-            do { try process.run() }
-            catch { failLaunch(config, previous: previous, "無法啟動掃描助手：\(error.localizedDescription)") }
+        }
+        process.arguments = arguments
+        process.standardInput = channel?.child ?? FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = errors
+        let accessResult = accessTask
+        process.terminationHandler = { [weak self] child in
+            let output = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            Task { @MainActor in
+                defer { withExtendedLifetime(outputLease) {} }
+                let accessError = await accessResult?.value
+                guard let self else { return }
+                self.authorizing = false
+                if child.terminationStatus != 0, !JobFiles.isRunning(config.jobURL) {
+                    let reason = accessError ?? output.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "掃描助手未能完成。"
+                    try? Data((diagnostic + reason + "\n").utf8).write(to: log, options: .atomic)
+                    self.failLaunch(config, previous: previous, reason)
+                } else { self.poll(forceIndex: true) }
+            }
+        }
+        launchingSince = Date()
+        launcher = process
+        do { try process.run() }
+        catch {
+            authorizing = false
+            failLaunch(config, previous: previous, "無法啟動掃描助手：\(error.localizedDescription)")
         }
     }
 
@@ -427,8 +412,7 @@ final class AppModel: ObservableObject {
             defer { polling = false }
             guard self.job?.id == job.id, var fresh = loaded else { return }
             if authorizing {
-                // Authorization is complete when the worker has acquired its
-                // lock; the AppleScript process then waits for the whole scan.
+                // A worker can own the lock while its read-only open is awaiting consent.
                 if fresh.phase.active && fresh.pid > 0 && running { authorizing = false }
                 else { return }
             }

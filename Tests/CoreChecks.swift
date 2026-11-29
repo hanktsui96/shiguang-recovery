@@ -30,8 +30,8 @@ import Darwin
         let config = RecoveryConfig(id: "TEST", createdAt: Date(), ownerUID: getuid(), source: source, jobPath: "/tmp/fixture", photos: true, videos: true, keepBroken: false)
         guard config.engineCommand.contains("partition_none"), config.engineCommand.contains("mov,enable"), !config.engineCommand.contains("freespace"), !config.engineCommand.contains("write") else { fatalError("Unsafe command") }
         let hostile = "a'`touch /tmp/SHOULD_NOT_EXIST`$(id) b"
-        let quoted = try Commands.run("/bin/sh", ["-c", "printf '%s' " + shellQuote(hostile)])
-        guard quoted.text == hostile else { fatalError("Shell quoting failed") }
+        let quoted = try Commands.run("/usr/bin/printf", ["%s", hostile])
+        guard quoted.text == hostile else { fatalError("Literal process argument changed") }
         var meter = ScanSpeedMeter()
         meter.reset(offset: 600_000_000_000, pass: 0, at: 1000)
         precondition(meter.record(offset: 600_100_000_000, pass: 0, at: 1001) == 100_000_000, "Resume must exclude paused time and old bytes")
@@ -68,7 +68,7 @@ import Darwin
         print("PASS: physical topology, shared output, exclusive source and cross-job source/output conflicts")
         try checkFailedResume(source: source)
         print("PASS: recent scan throughput, resume baseline, stalled/backward/pass reset, paused and stale speed labels")
-        print("PASS: read-only carving command and shell argument quoting; no physical drive needed")
+        print("PASS: read-only carving command and literal process arguments; no physical drive needed")
     }
 
     static func checkFailedResume(source: RecoverySource) throws {
@@ -77,9 +77,9 @@ import Darwin
         defer { try? FileManager.default.removeItem(at: root) }
         let config = RecoveryConfig(id: UUID().uuidString, createdAt: Date(), ownerUID: getuid(), source: source,
                                     jobPath: root.path, photos: true, videos: true, keepBroken: false)
-        let bootstrap = try JobFiles.launchConfig(config, prepareDiskLocks: false)
+        try JobFiles.prepareLock(config)
         let lock = try JobFiles.lockURL(config)
-        defer { try? FileManager.default.removeItem(at: bootstrap); try? FileManager.default.removeItem(at: lock) }
+        defer { try? FileManager.default.removeItem(at: lock) }
         let checkpoint = root.appendingPathComponent("photorec.ses")
         let proof = Data("unchanged checkpoint".utf8)
         try proof.write(to: checkpoint)
