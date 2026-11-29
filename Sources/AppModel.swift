@@ -313,12 +313,13 @@ final class AppModel: ObservableObject {
     }
 
     private func startWorker(_ config: RecoveryConfig, resume: Bool, outputLease: ScanStorage, bootstrap: URL?) {
+        let previous = try? JobFiles.read(RecoveryState.self, from: config.stateURL)
         let fallback = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent().appendingPathComponent("RecoveryWorker")
         let worker = Bundle.main.url(forAuxiliaryExecutable: "RecoveryWorker") ?? fallback
         let diagnostic = "bundle=\(Bundle.main.bundleURL.path)\nexecutable=\(Bundle.main.executableURL?.path ?? "nil")\nworker=\(worker.path)\nsourceDevice=\(config.source.isDevice)\nresume=\(resume)\n"
         try? Data(diagnostic.utf8).write(to: config.jobURL.appendingPathComponent("啟動診斷.txt"), options: .atomic)
         guard FileManager.default.isExecutableFile(atPath: worker.path) else {
-            failLaunch(config, "找不到可執行的掃描助手：\(worker.path)")
+            failLaunch(config, previous: previous, "找不到可執行的掃描助手：\(worker.path)")
             return
         }
         launchingSince = Date()
@@ -326,7 +327,6 @@ final class AppModel: ObservableObject {
             authorizing = true
             state?.phase = .authorizing
             state?.message = "macOS 將要求管理員授權，以唯讀方式讀取來源硬碟。密碼只會交給系統。"
-            let logfile = config.jobURL.appendingPathComponent("啟動記錄.log")
             // Keep the authorization shell attached. macOS may reap background
             // children when the short-lived authorization command returns.
             // The system authorization shell must not touch removable volumes.
@@ -348,25 +348,19 @@ final class AppModel: ObservableObject {
                         try? handle.close()
                     }
                     if result.status != 0, JobFiles.isRunning(config.jobURL) { poll(); return }
-                    if let final = try? JobFiles.read(RecoveryState.self, from: config.stateURL), final.pid > 0, !final.phase.active,
-                       result.status == 0 || final.phase == .failed {
-                        state = final
-                        refreshIndex(force: true)
-                    } else if result.status != 0 {
-                        let text: String
-                        if result.text.contains("Operation not permitted") {
-                            text = "macOS 的隱私權保護阻止了外接磁碟存取。請到系統設定 → 隱私權與安全性 → 完整磁碟存取權，加入並開啟「拾光恢復.app」，結束並重新開啟程式後再按重新啟動掃描。"
-                        } else if result.text.contains("-128") {
-                            text = "系統授權已取消，尚未開始讀取硬碟。"
-                        } else {
-                            text = "系統未允許啟動掃描：\(result.text.prefix(500))"
-                        }
-                        let details = (try? String(contentsOf: logfile, encoding: .utf8))?.nilIfEmpty
-                        failLaunch(config, result.text.contains("Operation not permitted") ? text : details.map { "掃描助手未能啟動：\($0.suffix(700))" } ?? text)
-                    } else { poll(forceIndex: true) }
+                    guard result.status != 0 else { poll(forceIndex: true); return }
+                    let text: String
+                    if RawDiskAccessDenied.matches(result.text) {
+                        text = RawDiskAccessDenied.message
+                    } else if result.text.contains("(-128)") {
+                        text = "系統授權已取消，尚未開始讀取硬碟。"
+                    } else {
+                        text = "系統未允許啟動掃描：\(result.text.prefix(500))"
+                    }
+                    failLaunch(config, previous: previous, text)
                 } catch {
                     authorizing = false
-                    failLaunch(config, "無法啟動系統授權：\(error.localizedDescription)")
+                    failLaunch(config, previous: previous, "無法啟動系統授權：\(error.localizedDescription)")
                 }
             }
         } else {
@@ -381,9 +375,8 @@ final class AppModel: ObservableObject {
                 let message = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
                 Task { @MainActor in
                     defer { withExtendedLifetime(outputLease) {} }
-                    if child.terminationStatus != 0, !JobFiles.isRunning(config.jobURL),
-                       let final = try? JobFiles.read(RecoveryState.self, from: config.stateURL), final.phase != .failed {
-                        self?.failLaunch(config, message.trimmingCharacters(in: .whitespacesAndNewlines))
+                    if child.terminationStatus != 0, !JobFiles.isRunning(config.jobURL) {
+                        self?.failLaunch(config, previous: previous, message.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? "掃描助手未能完成。")
                     } else { self?.poll(forceIndex: true) }
                 }
             }
@@ -391,14 +384,22 @@ final class AppModel: ObservableObject {
             state?.phase = .preparing
             state?.message = "正在開啟原始磁碟映像。"
             do { try process.run() }
-            catch { failLaunch(config, "無法啟動掃描助手：\(error.localizedDescription)") }
+            catch { failLaunch(config, previous: previous, "無法啟動掃描助手：\(error.localizedDescription)") }
         }
     }
 
-    private func failLaunch(_ config: RecoveryConfig, _ message: String) {
-        state = RecoveryState(phase: .failed, message: message, total: config.source.size)
-        try? JobFiles.write(state!, to: config.stateURL)
-        error = message
+    private func failLaunch(_ config: RecoveryConfig, previous: RecoveryState?, _ message: String) {
+        let final = try? JobFiles.recordLaunchFailure(config, previous: previous, message: message)
+        guard job?.id == config.id else { return }
+        if let final {
+            state = final
+            if final.phase == .failed || final.message == message { error = final.message }
+        } else if JobFiles.isRunning(config.jobURL) {
+            poll()
+        } else {
+            state = (try? JobFiles.scanState(config)) ?? previous
+            error = message
+        }
     }
 
     func retry() {
@@ -421,14 +422,14 @@ final class AppModel: ObservableObject {
         polling = true
         Task {
             let (loaded, running) = await Task.detached(priority: .utility) {
-                (try? JobFiles.read(RecoveryState.self, from: job.stateURL), JobFiles.isRunning(job.jobURL))
+                (try? JobFiles.scanState(job, repairLegacy: true), JobFiles.isRunning(job.jobURL))
             }.value
             defer { polling = false }
             guard self.job?.id == job.id, var fresh = loaded else { return }
             if authorizing {
                 // Authorization is complete when the worker has acquired its
                 // lock; the AppleScript process then waits for the whole scan.
-                if fresh.pid > 0 && running { authorizing = false }
+                if fresh.phase.active && fresh.pid > 0 && running { authorizing = false }
                 else { return }
             }
             if fresh.phase.active && !running, Date().timeIntervalSince(launchingSince ?? .distantPast) > 8 {
@@ -473,12 +474,12 @@ final class AppModel: ObservableObject {
         if (busy || comparisonRunning) && job?.id != config.id { return }
         videoCatalogTask?.cancel(); videoCatalogTask = nil; videoCataloging = false; lastVideoCatalogSignature = nil
         job = config
-        state = try? JobFiles.read(RecoveryState.self, from: config.stateURL)
+        state = try? JobFiles.scanState(config)
         imageSource = config.source.disk == nil ? config.source : nil
         photos = config.photos; videos = config.videos; keepBroken = config.keepBroken
         selectedDiskID = config.source.disk?.id
         destination = config.jobURL.deletingLastPathComponent().deletingLastPathComponent()
-        section = .results
+        section = RawDiskAccessDenied.matches(state?.message ?? "") ? .scan : .results
         index = MediaIndex(items: [], bytes: 0)
         limit = 120
         launchingSince = nil

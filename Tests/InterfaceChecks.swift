@@ -2,7 +2,7 @@ import Foundation
 @main enum InterfaceChecks {
     @MainActor static func main() async throws {
         let table = try JSONDecoder().decode(I18n.Table.self, from: Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1])))
-        let keys = ["start", "pause", "resume", "compare", "existing", "unmatched", "pending", "read_only", "scan", "files", "history", "scan_speed", "tip_scan_speed", "close", "preview_unavailable"]
+        let keys = ["start", "pause", "resume", "compare", "existing", "unmatched", "pending", "read_only", "scan", "files", "history", "scan_speed", "tip_scan_speed", "close", "preview_unavailable", "disk_access_help"]
         for language in InterfaceLanguage.allCases {
             for key in keys {
                 let value = I18n.text(key, language: language, table: table)

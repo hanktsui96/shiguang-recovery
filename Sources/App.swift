@@ -138,9 +138,14 @@ private struct RootView: View {
         .sheet(item: $model.previewItem) { item in
             MediaPreview(item: item).environmentObject(model)
         }
-        .alert(model.t("error"), isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {
+        .alert(model.t(RawDiskAccessDenied.matches(model.error ?? "") ? "permissions" : "title"), isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {
+            if RawDiskAccessDenied.matches(model.error ?? "") {
+                Button(model.t("permissions"), action: openPermissions)
+            }
             Button(model.t("ok")) { model.error = nil }
-        } message: { Text(model.error ?? "") }
+        } message: {
+            Text(RawDiskAccessDenied.matches(model.error ?? "") ? model.t("disk_access_help") : model.error ?? "")
+        }
     }
 }
 
@@ -448,7 +453,12 @@ private struct ProgressStrip: View {
                         .frame(width: 110, alignment: .trailing)
                         .help(model.t("tip_scan_speed")).accessibilityLabel(model.t("scan_speed") + " " + state.scanSpeedLabel())
                     Text("\(formattedBytes(state.offset)) / \(formattedBytes(state.total))").font(.system(size: 11, design: .monospaced)).frame(width: 180, alignment: .trailing)
-                    Button { model.openLog() } label: { Image(systemName: "doc.text.magnifyingglass") }.buttonStyle(.plain).help(state.message).accessibilityLabel(model.t("log")).disabled(model.demoMode)
+                    if RawDiskAccessDenied.matches(state.message) {
+                        Button(action: openPermissions) { Image(systemName: "lock.trianglebadge.exclamationmark") }
+                            .buttonStyle(.plain).help(model.t("disk_access_help")).accessibilityLabel(model.t("permissions"))
+                    } else {
+                        Button { model.openLog() } label: { Image(systemName: "doc.text.magnifyingglass") }.buttonStyle(.plain).help(state.message).accessibilityLabel(model.t("log")).disabled(model.demoMode)
+                    }
                 }
             }
             if let comparison = model.comparison {
@@ -810,7 +820,7 @@ private struct HistoryView: View {
                                 Text(job.createdAt.formatted(date: .numeric, time: .shortened)).font(.system(size: 12)).foregroundStyle(.secondary)
                             }
                             Spacer()
-                            if let state = try? JobFiles.read(RecoveryState.self, from: job.stateURL) {
+                            if let state = try? JobFiles.scanState(job) {
                                 Text(model.t(state.phase == .completed ? "complete" : state.phase.rawValue)).font(.custom(model.language.fontName, size: 12))
                             }
                             Image(systemName: "folder.fill").foregroundStyle(xpGold)

@@ -7,6 +7,16 @@ struct RecoveryError: LocalizedError {
     var errorDescription: String? { message }
 }
 
+struct RawDiskAccessDenied: LocalizedError {
+    static let message = "macOS 未允許拾光恢復讀取這顆硬碟。"
+    var errorDescription: String? { Self.message }
+
+    static func matches(_ text: String) -> Bool {
+        text.contains(message) || text.contains("macOS 的隱私權保護阻止了外接磁碟存取")
+            || text.contains("無法以唯讀方式開啟來源：Operation not permitted")
+    }
+}
+
 struct CommandResult {
     var status: Int32
     var data: Data
@@ -483,6 +493,77 @@ enum JobFiles {
     }
     static func read<T: Decodable>(_ type: T.Type, from url: URL) throws -> T {
         try decoder.decode(type, from: Data(contentsOf: url))
+    }
+
+    private static func whileIdle<T>(_ config: RecoveryConfig, _ body: () throws -> T) throws -> T? {
+        let fd = open(try lockURL(config).path, O_RDWR | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { close(fd) }
+        if flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            if errno == EWOULDBLOCK { return nil }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        return try body()
+    }
+
+    private struct LoggedProgress: Decodable {
+        let event: String
+        let pass: Int
+        let offset, total: Int64
+        let found: Int
+        let elapsed: Double
+    }
+
+    static func scanState(_ config: RecoveryConfig, repairLegacy: Bool = false) throws -> RecoveryState {
+        let saved = try read(RecoveryState.self, from: config.stateURL)
+        // Older builds replaced progress with zero when a resume failed before
+        // PhotoRec started. Its checkpoint and previous progress events survived.
+        guard saved.phase == .failed, saved.offset == 0, saved.found == 0,
+              saved.pid == 0 || RawDiskAccessDenied.matches(saved.message), config.canResume,
+              let log = try? FileHandle(forReadingFrom: config.jobURL.appendingPathComponent("引擎輸出.log"))
+        else { return saved }
+        defer { try? log.close() }
+        guard let end = try? log.seekToEnd() else { return saved }
+        guard (try? log.seek(toOffset: end > 65536 ? end - 65536 : 0)) != nil,
+              let tail = try? log.read(upToCount: 65536) else { return saved }
+        for line in tail.split(separator: 10).reversed() {
+            guard let event = try? decoder.decode(LoggedProgress.self, from: line),
+                  event.event == "progress", event.total > 0, event.total == config.source.size,
+                  (0...event.total).contains(event.offset), event.pass >= 0, event.found >= 0,
+                  event.elapsed.isFinite, event.elapsed >= 0 else { continue }
+            var restored = saved
+            restored.phase = .paused
+            restored.pid = 0; restored.enginePID = 0; restored.bytesPerSecond = 0
+            restored.pass = event.pass; restored.offset = event.offset; restored.total = event.total
+            restored.found = event.found; restored.elapsed = event.elapsed
+            if RawDiskAccessDenied.matches(saved.message) { restored.message = RawDiskAccessDenied.message }
+            if repairLegacy, let lease = try? ScanStorage.outputLease(for: config.jobURL, owner: config.ownerUID) {
+                defer { withExtendedLifetime(lease) {} }
+                if let current = try? whileIdle(config, {
+                    let latest = try read(RecoveryState.self, from: config.stateURL)
+                    guard latest == saved, config.canResume else { return latest }
+                    try write(restored, to: config.stateURL)
+                    return restored
+                }) { return current }
+            }
+            return restored
+        }
+        return saved
+    }
+
+    // The caller holds an output lease. A late authorization dialog must not
+    // overwrite a newer attempt or a worker that has already started.
+    static func recordLaunchFailure(_ config: RecoveryConfig, previous: RecoveryState?, message: String) throws -> RecoveryState? {
+        try whileIdle(config) {
+            let current = try? read(RecoveryState.self, from: config.stateURL)
+            guard current == previous, current?.phase != .completed else { return current }
+            var state = (try? scanState(config)) ?? current ?? RecoveryState(phase: .failed, message: "", total: config.source.size)
+            state.phase = config.canResume ? .paused : .failed
+            state.message = message; state.updatedAt = Date()
+            state.pid = 0; state.enginePID = 0; state.bytesPerSecond = 0
+            try write(state, to: config.stateURL)
+            return state
+        } ?? nil
     }
     static func prepare(source: RecoverySource, destination: URL, photos: Bool, videos: Bool, keepBroken: Bool) throws -> RecoveryConfig {
         guard photos || videos else { throw RecoveryError("請至少選擇相片或影片。") }

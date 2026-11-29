@@ -66,7 +66,48 @@ import Darwin
         do { _ = try ScanStorage(shared, owner: getuid()); fatalError("Active source accepted as output") }
         catch is RecoveryError {}
         print("PASS: physical topology, shared output, exclusive source and cross-job source/output conflicts")
+        try checkFailedResume(source: source)
         print("PASS: recent scan throughput, resume baseline, stalled/backward/pass reset, paused and stale speed labels")
         print("PASS: read-only carving command and shell argument quoting; no physical drive needed")
+    }
+
+    static func checkFailedResume(source: RecoverySource) throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let config = RecoveryConfig(id: UUID().uuidString, createdAt: Date(), ownerUID: getuid(), source: source,
+                                    jobPath: root.path, photos: true, videos: true, keepBroken: false)
+        let bootstrap = try JobFiles.launchConfig(config, prepareDiskLocks: false)
+        let lock = try JobFiles.lockURL(config)
+        defer { try? FileManager.default.removeItem(at: bootstrap); try? FileManager.default.removeItem(at: lock) }
+        let checkpoint = root.appendingPathComponent("photorec.ses")
+        let proof = Data("unchanged checkpoint".utf8)
+        try proof.write(to: checkpoint)
+        let log = root.appendingPathComponent("引擎輸出.log")
+        let good = #"{"event":"progress","pass":1,"offset":3072,"total":4096,"found":9,"elapsed":17}"#
+        let wrong = #"{"event":"progress","pass":2,"offset":4,"total":8,"found":1,"elapsed":1}"#
+        try Data((good + "\n" + wrong + "\n{\"event\":").utf8).write(to: log)
+        let failed = RecoveryState(phase: .failed, message: "macOS 的隱私權保護阻止了外接磁碟存取。", total: 4096)
+        try JobFiles.write(failed, to: config.stateURL)
+        let restored = try JobFiles.scanState(config, repairLegacy: true)
+        let persisted = try JobFiles.read(RecoveryState.self, from: config.stateURL)
+        precondition(restored == persisted && restored.phase == .paused && restored.offset == 3072 && restored.pass == 1)
+        precondition(restored.found == 9 && restored.elapsed == 17 && RawDiskAccessDenied.matches(restored.message))
+        let fd = open(lock.path, O_RDWR)
+        precondition(fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) == 0)
+        let running = try JobFiles.recordLaunchFailure(config, previous: persisted, message: "late")
+        close(fd)
+        precondition(running == nil)
+        let stale = try JobFiles.recordLaunchFailure(config, previous: failed, message: "stale")
+        precondition(stale == persisted)
+        let denied = try JobFiles.recordLaunchFailure(config, previous: persisted, message: RawDiskAccessDenied.message)
+        precondition(denied?.phase == .paused && denied?.offset == 3072 && denied?.found == 9)
+        let kept = try Data(contentsOf: checkpoint)
+        precondition(kept == proof && !RawDiskAccessDenied.matches("儲存位置：Operation not permitted"))
+        try FileManager.default.removeItem(at: checkpoint)
+        try JobFiles.write(failed, to: config.stateURL)
+        let fresh = try JobFiles.scanState(config, repairLegacy: true)
+        precondition(fresh.phase == .failed && fresh.offset == 0)
+        print("PASS: failed resume keeps counters, repairs legacy zero from the matching log, preserves checkpoint, rejects stale and simultaneous updates")
     }
 }

@@ -141,6 +141,17 @@ matching(other_config)
 assert not (other_config.parent / "暫停請求").exists()
 print("PASS: two simultaneous source images, shared destination, independent output and pause, same source rejected across job IDs", flush=True)
 print("PASS: duplicate-job lock, graceful pause, persisted PhotoRec session", flush=True)
+saved_state = (config.parent / "掃描狀態.json").read_bytes()
+checkpoint = config.parent / "photorec.ses"
+saved_session = checkpoint.read_bytes()
+try:
+    checkpoint.write_bytes(b"incomplete test session")
+    code, _, reason = wait_for(execute(config, resume=True))
+    assert code != 0 and "進度檔" in reason, reason
+    assert (config.parent / "掃描狀態.json").read_bytes() == saved_state
+finally:
+    checkpoint.write_bytes(saved_session)
+print("PASS: real worker rejects an invalid resume without resetting a paused scan", flush=True)
 (config.parent / "暫停請求").unlink()
 code, out, err = wait_for(execute(config, resume=True), timeout=90)
 assert code == 0 and state(config)["phase"] == "completed", (code, err, state(config))

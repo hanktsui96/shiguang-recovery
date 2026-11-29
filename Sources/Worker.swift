@@ -10,6 +10,7 @@ final class RecoveryWorker {
     let resume: Bool
     var state: RecoveryState
     let engine: Process = Process()
+    var engineStarted = false
     var mountedVolumes: [DiskVolume] = []
     var lockFD: Int32 = -1
     var storageLease: ScanStorage?
@@ -38,11 +39,6 @@ final class RecoveryWorker {
         guard let account = getpwuid(uid_t(config.ownerUID)) else { throw RecoveryError("找不到建立工作的使用者帳戶。") }
         ownerGID = account.pointee.pw_gid
         state = RecoveryState(phase: .preparing, message: "正在核對來源與儲存磁碟。", pid: getpid(), total: config.source.size)
-        if resume, geteuid() != 0, let old = try? JobFiles.read(RecoveryState.self, from: config.stateURL) {
-            state.offset = old.offset
-            state.found = old.found
-            state.elapsed = old.elapsed
-        }
     }
 
     func saveState() {
@@ -87,7 +83,16 @@ final class RecoveryWorker {
         let sourcePath: String
         if let live = sourceDisk {
             guard geteuid() == 0 else { throw RecoveryError("實體硬碟掃描需要 macOS 管理員授權。請在程式中按開始掃描。") }
-            mountedVolumes = live.volumes.filter { $0.mountPoint != nil }
+            let mounted = live.volumes.filter { $0.mountPoint != nil }
+            if !mounted.isEmpty {
+                // A privacy denial must leave a mounted volume accessible. Some
+                // drivers require unmounting before even a read-only open.
+                let probe = open(live.rawPath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+                if probe >= 0 { close(probe) }
+                else if errno == EPERM || errno == EACCES { throw RawDiskAccessDenied() }
+                else if errno != EBUSY { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            }
+            mountedVolumes = mounted
             let unmount = try Commands.run("/usr/sbin/diskutil", ["unmountDisk", "/dev/\(live.device)"])
             guard unmount.status == 0 else {
                 throw RecoveryError("無法卸載來源硬碟。請關閉正在使用這顆硬碟的 Finder 視窗或程式後再試。\n\(unmount.text.prefix(250))")
@@ -100,9 +105,11 @@ final class RecoveryWorker {
         } else {
             sourcePath = try config.source.checkedImageURL().path
         }
-        let sourceFD = open(sourcePath, O_RDONLY | O_NOFOLLOW)
+        let sourceFD = open(sourcePath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
         guard sourceFD >= 0 else {
-            throw RecoveryError("無法以唯讀方式開啟來源：\(String(cString: strerror(errno)))。若顯示 Operation not permitted，請重新將本機版拾光恢復加入完全取用磁碟權限。")
+            let code = errno
+            if sourceDisk != nil && (code == EPERM || code == EACCES) { throw RawDiskAccessDenied() }
+            throw RecoveryError("無法以唯讀方式開啟來源：\(String(cString: strerror(code)))")
         }
         sourceHandle = FileHandle(fileDescriptor: sourceFD, closeOnDealloc: true)
         try dropPrivileges()
@@ -114,11 +121,13 @@ final class RecoveryWorker {
         try DiskInventory.validateDestination(config.jobURL, source: checkedSource)
         guard !resume || config.canResume else { throw RecoveryError("找不到可延續的進度檔。請建立新的掃描。") }
         if !resume && config.canResume { throw RecoveryError("此工作已有進度，請使用繼續掃描。") }
-        if resume, let old = try? JobFiles.read(RecoveryState.self, from: config.stateURL) {
-            state.offset = old.offset; state.found = old.found; state.elapsed = old.elapsed
+        if resume {
+            try validateSession()
+            if let old = try? JobFiles.scanState(config) {
+                state.offset = old.offset; state.pass = old.pass
+                state.found = old.found; state.elapsed = old.elapsed; state.readErrors = old.readErrors
+            }
         }
-        saveState()
-        if resume { try validateSession() }
 
         let engineURL = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Resources/engine/photorec")
         guard FileManager.default.isExecutableFile(atPath: engineURL.path) else { throw RecoveryError("程式內的 PhotoRec 引擎遺失，請重新編譯或重新安裝。") }
@@ -139,6 +148,7 @@ final class RecoveryWorker {
         engine.standardInput = sourceHandle!
         engine.terminationHandler = { [weak self] _ in DispatchQueue.main.async { self?.finish() } }
         try engine.run()
+        engineStarted = true
         try? sourceHandle?.close()
         sourceHandle = nil
 
@@ -316,8 +326,11 @@ final class RecoveryWorker {
         guard hasLock, storageLease != nil else { return }
         if engine.isRunning { _ = kill(engine.processIdentifier, SIGINT); engine.waitUntilExit() }
         // Any failure after unmount still restores only a read-only mount.
-        try? dropPrivileges()
+        do { try dropPrivileges() } catch { return }
         remountReadOnly()
+        // A failed resume did not advance the engine. Its original state must
+        // still be available when the UI records the reason under the job lock.
+        guard engineStarted || (!resume && !config.canResume) else { return }
         state.phase = .failed
         state.bytesPerSecond = 0
         state.message = error.localizedDescription
