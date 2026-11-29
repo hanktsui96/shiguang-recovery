@@ -279,9 +279,9 @@
     "en": "Download the local macOS recovery app."
   },
   "package_tip": {
-    "zh-Hant": "1.1.4 · Apple Silicon · macOS 14 或更新版本。使用臨時簽章，尚未經 Apple 公證。",
-    "yue-Hant": "1.1.4 · Apple Silicon · macOS 14 或更新版本。使用臨時簽章，尚未經 Apple 公證。",
-    "en": "Version 1.1.4 · Apple Silicon · macOS 14 or later. Ad-hoc signed; not notarized."
+    "zh-Hant": "1.2.0 · Apple Silicon · macOS 14 或更新版本。使用臨時簽章，尚未經 Apple 公證。",
+    "yue-Hant": "1.2.0 · Apple Silicon · macOS 14 或更新版本。使用臨時簽章，尚未經 Apple 公證。",
+    "en": "Version 1.2.0 · Apple Silicon · macOS 14 or later. Ad-hoc signed; not notarized."
   },
   "requirements_tip": {
     "zh-Hant": "macOS 14+、Apple Silicon。「現有檔案比對」需要 Apple 命令列工具中的 Python 3。掃描實體硬碟時，結果須存到另一顆實體磁碟。",
@@ -328,5 +328,13 @@
     "yue-Hant": "權限同資料流",
     "en": "Permissions & data flow",
     "ja": "権限とデータの流れ"
-  }
+  },
+  "native_features": {
+  "zh-Hant": "2002 年廣州可玩開場・多來源獨立掃描",
+  "yue-Hant": "2002 年廣州可玩開場・多來源獨立掃描",
+  "zh-Hans": "2002 年广州可玩开场・多来源独立扫描",
+  "yue-Hans": "2002 年广州可玩开场・多来源独立扫描",
+  "en": "Playable Guangzhou 2002 opening · Independent source scans",
+  "ja": "2002年広州のプレイ可能な導入・複数ソースの個別スキャン"
+}
 }

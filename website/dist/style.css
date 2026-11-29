@@ -11,3 +11,5 @@
 @media(max-width:540px){.album-content{height:100%}}
 
 .quick-languages{display:flex;justify-content:flex-end;gap:6px;padding:4px 10px;border-bottom:1px solid #bbb9ac;background:#ece9d8;flex:none}.quick-languages button{min-height:32px;padding:3px 12px;border:1px solid #8190a3;border-radius:3px;background:linear-gradient(#fff,#e3e5df);font-size:.875rem}.quick-languages button[aria-pressed=true]{border-color:#1b59b5;background:#dceaff;font-weight:700}.quick-languages button:hover{border-color:#1b59b5}
+
+.release-features{font-size:.875rem;line-height:1.6;margin:0 0 18px;overflow-wrap:anywhere}
