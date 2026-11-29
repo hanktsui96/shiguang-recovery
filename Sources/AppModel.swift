@@ -28,30 +28,32 @@ final class AppModel: ObservableObject {
     @Published var refreshing = false
     @Published var preparing = false
     @Published var error: String?
-    @Published var job: RecoveryConfig?
+    @Published var job: RecoveryConfig? { didSet { scheduleResults() } }
     @Published var state: RecoveryState?
     @Published var previewItem: RecoveredMedia?
-    @Published var index = MediaIndex(items: [], bytes: 0)
+    @Published var index = MediaIndex(items: [], bytes: 0) { didSet { mediaRevision &+= 1; libraryChanged() } }
     @Published var recentJobs: [RecoveryConfig] = []
-    @Published var mediaFilter: MediaKind = .photo
-    @Published var search = ""
-    @Published var hideThumbnails = true
+    @Published var mediaFilter: MediaKind = .photo { didSet { scheduleResults() } }
+    @Published var search = "" { didSet { scheduleResults(debounce: true) } }
+    @Published var hideThumbnails = true { didSet { scheduleResults() } }
     @Published var limit = 120
     @Published var indexing = false
     @Published var language = InterfaceLanguage(rawValue: UserDefaults.standard.string(forKey: "interfaceLanguage") ?? "zh-Hant") ?? .traditional {
         didSet { UserDefaults.standard.set(language.rawValue, forKey: "interfaceLanguage") }
     }
-    @Published var existingFilter: ExistingFilter = .exclude
-    @Published var comparison: ComparisonSnapshot?
+    @Published var existingFilter: ExistingFilter = .exclude { didSet { scheduleResults() } }
+    @Published var comparison: ComparisonSnapshot? { didSet { libraryChanged() } }
     @Published var comparisonRunning = false
-    @Published var photoCatalog = PhotoCatalog()
+    @Published var photoCatalog = PhotoCatalog() { didSet { libraryChanged() } }
     @Published var cataloging = false
-    @Published var photoYear: Int?
-    @Published var photoYearStart: Int?
-    @Published var photoYearEnd: Int?
-    @Published var includeUnknownDates = true
+    @Published var photoYear: Int? { didSet { scheduleResults() } }
+    @Published var photoYearStart: Int? { didSet { scheduleResults() } }
+    @Published var photoYearEnd: Int? { didSet { scheduleResults() } }
+    @Published var includeUnknownDates = true { didSet { scheduleResults() } }
     @Published var yearRangeEditor = false
-    @Published var oldestFirst = true
+    @Published var oldestFirst = true { didSet { scheduleResults() } }
+    @Published private(set) var results = ResultsProjection()
+    @Published private(set) var resultsUpdating = false
     @Published var martianMode = UserDefaults.standard.bool(forKey: "martianMode") {
         didSet { UserDefaults.standard.set(martianMode, forKey: "martianMode") }
     }
@@ -64,6 +66,38 @@ final class AppModel: ObservableObject {
     private var launcher: Process?
     private var authorizing = false
     private var launchingSince: Date?
+    private let resultsEngine = ResultsEngine()
+    private var resultsTask: Task<Void, Never>?
+    private var libraryRevision = 0
+    private var mediaRevision = 0
+    private var resultsGeneration = 0
+    private var polling = false
+    private var lastIndexedFound: Int?
+    private var lastComparisonStamp: ComparisonFiles.Stamp?
+
+    private func libraryChanged() { libraryRevision &+= 1; scheduleResults() }
+    private func scheduleResults(debounce: Bool = false) {
+        resultsGeneration &+= 1
+        let generation = resultsGeneration, revision = libraryRevision
+        let inputIndex = index, inputComparison = comparison, inputCatalog = photoCatalog
+        let filter = ResultsFilter(media: mediaFilter, existing: existingFilter, hideThumbnails: hideThumbnails, search: search,
+            year: photoYear, fromYear: photoYearStart, toYear: photoYearEnd, includeUnknown: includeUnknownDates,
+            oldestFirst: oldestFirst, photosAllowed: job?.photos != false, videosAllowed: job?.videos != false)
+        resultsTask?.cancel()
+        if !resultsUpdating { resultsUpdating = true }
+        let engine = resultsEngine
+        resultsTask = Task { [weak self] in
+            if debounce { try? await Task.sleep(nanoseconds: 150_000_000) }
+            else { await Task.yield() }
+            guard !Task.isCancelled else { return }
+            let value = await engine.project(index: inputIndex, comparison: inputComparison, catalog: inputCatalog, revision: revision, filter: filter)
+            guard let self, !Task.isCancelled, self.resultsGeneration == generation, let value else { return }
+            self.results = value; self.resultsUpdating = false; self.resultsTask = nil
+        }
+    }
+    func waitForResults() async {
+        while let task = resultsTask { await task.value }
+    }
 
     var selectedDisk: RecoveryDisk? { disks.first { $0.id == selectedDiskID } }
     var source: RecoverySource? {
@@ -81,47 +115,15 @@ final class AppModel: ObservableObject {
     }
     func match(for item: RecoveredMedia) -> FileComparison? { comparison?.record(for: item) }
     func matchStatus(_ item: RecoveredMedia) -> String { match(for: item)?.status ?? "pending" }
-    var photoYears: [Int] {
-        Array(Set(index.items.filter { $0.kind == .photo && !$0.isThumbnail && matchStatus($0) != "existing" }.compactMap { photoCatalog.facts(for: $0)?.year })).sorted()
-    }
+    var photoYears: [Int] { results.years }
     var comparisonCounts: (existing: Int, unmatched: Int, pending: Int) {
-        var e = 0, u = 0, p = 0
-        for item in index.items where (!hideThumbnails || !item.isThumbnail) && (mediaFilter == .all || item.kind == mediaFilter) {
-            switch matchStatus(item) { case "existing": e += 1; case "unmatched": u += 1; default: p += 1 }
-        }
-        return (e, u, p)
+        (results.existing, results.unmatched, results.pending)
     }
     var phaseTitle: String {
         guard let phase = state?.phase else { return t("scan") }
         return t(phase == .completed ? "complete" : phase.rawValue)
     }
-    var filteredItems: [RecoveredMedia] {
-        let visible = index.items.filter { item in
-            let status = matchStatus(item)
-            let allowed: Bool
-            switch existingFilter {
-            case .exclude: allowed = status != "existing"
-            case .all: allowed = true
-            case .existing: allowed = status == "existing"
-            case .unmatched: allowed = status == "unmatched"
-            case .pending: allowed = status == "pending" || status == "error"
-            }
-            return allowed &&
-            (photoYear == nil || (item.kind == .photo && (photoYear == 0 ? photoCatalog.facts(for: item)?.year == nil : photoCatalog.facts(for: item)?.year == photoYear))) &&
-            acceptsPhotoYearRange(item) &&
-            (mediaFilter == .all || item.kind == mediaFilter) &&
-            (!hideThumbnails || !item.isThumbnail) &&
-            (search.isEmpty || item.name.localizedCaseInsensitiveContains(search)) &&
-            (job?.photos != false || item.kind != .photo) &&
-            (job?.videos != false || item.kind != .video)
-        }
-        guard oldestFirst && mediaFilter == .photo else { return visible }
-        return visible.sorted { a, b in
-            let da = photoCatalog.facts(for: a)?.date, db = photoCatalog.facts(for: b)?.date
-            if da != db { return (da ?? "9999") < (db ?? "9999") }
-            return a.modified != b.modified ? a.modified < b.modified : a.name.localizedStandardCompare(b.name) == .orderedAscending
-        }
-    }
+    var filteredItems: [RecoveredMedia] { results.items }
     func acceptsPhotoYearRange(_ item: RecoveredMedia) -> Bool {
         guard let from = photoYearStart, let to = photoYearEnd else { return true }
         guard item.kind == .photo else { return false }
@@ -354,34 +356,49 @@ final class AppModel: ObservableObject {
     }
 
     func poll(forceIndex: Bool = false) {
-        guard !demoMode, let job else { return }
+        guard !demoMode, !polling, let job else { return }
         pollComparison()
-        if var fresh = try? JobFiles.read(RecoveryState.self, from: job.stateURL) {
+        polling = true
+        Task {
+            let (loaded, running) = await Task.detached(priority: .utility) {
+                (try? JobFiles.read(RecoveryState.self, from: job.stateURL), JobFiles.isRunning(job.jobURL))
+            }.value
+            defer { polling = false }
+            guard self.job?.id == job.id, var fresh = loaded else { return }
             if authorizing {
                 // Authorization is complete when the worker has acquired its
                 // lock; the AppleScript process then waits for the whole scan.
-                if fresh.pid > 0 && JobFiles.isRunning(job.jobURL) { authorizing = false }
+                if fresh.pid > 0 && running { authorizing = false }
                 else { return }
             }
-            if fresh.phase.active && !JobFiles.isRunning(job.jobURL), Date().timeIntervalSince(launchingSince ?? .distantPast) > 8 {
+            if fresh.phase.active && !running, Date().timeIntervalSince(launchingSince ?? .distantPast) > 8 {
                 fresh.phase = .interrupted
                 fresh.message = job.canResume ? "上次掃描已中斷，進度檔仍在，可繼續掃描。" : "掃描程序未在執行。已找回的檔案仍在結果資料夾。"
             }
             let wasActive = state?.phase.active ?? false
             if state != fresh { state = fresh }
             if wasActive && !fresh.phase.active { refreshIndex(force: true) }
+            let interval: Double = lastIndexedFound != fresh.found ? 6 : 30
+            if forceIndex || (busy && Date().timeIntervalSince(lastIndexed) > interval) { refreshIndex(force: forceIndex) }
         }
-        if forceIndex || (busy && Date().timeIntervalSince(lastIndexed) > 6) { refreshIndex(force: forceIndex) }
     }
 
     func refreshIndex(force: Bool = false) {
         guard !indexing, let job else { return }
         indexing = true
         lastIndexed = Date()
+        lastIndexedFound = state?.found
         let id = job.id
+        let previous = index
         Task {
-            let updated = await Task.detached(priority: .utility) { MediaIndex.read(job.jobURL) }.value
-            if self.job?.id == id { index = updated; refreshPhotoCatalog() }
+            let updated: MediaIndex? = await Task.detached(priority: .utility) {
+                let next = MediaIndex.read(job.jobURL)
+                return next == previous ? nil : next
+            }.value
+            if self.job?.id == id {
+                if let updated { index = updated }
+                refreshPhotoCatalog()
+            }
             indexing = false
         }
     }
@@ -402,6 +419,7 @@ final class AppModel: ObservableObject {
         clearPhotoYearRange()
         lastCatalogSignature = nil
         lastComparisonRead = .distantPast
+        lastComparisonStamp = nil
         poll(forceIndex: true)
     }
 
@@ -416,6 +434,7 @@ final class AppModel: ObservableObject {
         photoCatalog = PhotoCatalog()
         clearPhotoYearRange()
         lastCatalogSignature = nil
+        lastComparisonStamp = nil
         section = .scan
     }
 
@@ -465,11 +484,15 @@ final class AppModel: ObservableObject {
         comparisonReading = true
         lastComparisonRead = Date()
         let id = job.id
+        let previousStamp = lastComparisonStamp
         Task {
-            let result = await Task.detached(priority: .utility) { (ComparisonFiles.read(job.jobURL), ComparisonFiles.running(job.jobURL)) }.value
+            let result = await Task.detached(priority: .utility) {
+                let stamp = ComparisonFiles.stamp(job.jobURL)
+                return (stamp, stamp == previousStamp ? nil : ComparisonFiles.read(job.jobURL), ComparisonFiles.running(job.jobURL))
+            }.value
             if self.job?.id == id {
-                if comparison?.updated != result.0?.updated { comparison = result.0 }
-                if comparisonRunning != result.1 { comparisonRunning = result.1 }
+                if let snapshot = result.1 { lastComparisonStamp = result.0; comparison = snapshot }
+                if comparisonRunning != result.2 { comparisonRunning = result.2 }
                 refreshPhotoCatalog()
             }
             comparisonReading = false
@@ -516,14 +539,17 @@ final class AppModel: ObservableObject {
     }
     func refreshPhotoCatalog() {
         guard !demoMode, !cataloging, !busy, !comparisonRunning, comparison?.phase == "complete", let job else { return }
-        let items = index.items.filter { $0.kind == .photo && !$0.isThumbnail && matchStatus($0) != "existing" }
-        let signature = "\(job.id):\(items.count):\(comparison?.updated ?? 0)"
+        let signature = "\(job.id):\(mediaRevision):\(comparison?.updated ?? 0)"
         guard lastCatalogSignature != signature else { return }
         lastCatalogSignature = signature
         cataloging = true
         let cache = photoCatalog, id = job.id
+        let allItems = index.items, snapshot = comparison
         Task {
-            let updated = await Task.detached(priority: .utility) { PhotoCatalog.build(items, job: job.jobURL, cached: cache) }.value
+            let updated = await Task.detached(priority: .utility) {
+                let items = allItems.filter { $0.kind == .photo && !$0.isThumbnail && snapshot?.record(for: $0)?.status != "existing" }
+                return PhotoCatalog.build(items, job: job.jobURL, cached: cache)
+            }.value
             if self.job?.id == id { photoCatalog = updated }
             cataloging = false
         }

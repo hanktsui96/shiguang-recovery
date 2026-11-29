@@ -54,6 +54,7 @@ enum PhotoDecoder {
 actor PhotoRenderer {
     static let shared = PhotoRenderer()
     func thumbnail(for item: RecoveredMedia, maxPixelSize: Int) -> CGImage? {
-        autoreleasepool { PhotoDecoder.thumbnail(for: item, maxPixelSize: maxPixelSize) }
+        guard !Task.isCancelled else { return nil }
+        return autoreleasepool { PhotoDecoder.thumbnail(for: item, maxPixelSize: maxPixelSize) }
     }
 }

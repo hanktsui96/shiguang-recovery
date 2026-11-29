@@ -435,7 +435,7 @@ struct RecoveredMedia: Identifiable, Hashable {
     var name: String { url.lastPathComponent }
 }
 
-struct MediaIndex {
+struct MediaIndex: Equatable {
     var items: [RecoveredMedia]
     var bytes: Int64
     var photos: Int { items.filter { $0.kind == .photo }.count }

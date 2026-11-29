@@ -437,13 +437,13 @@ private struct ResultsView: View {
             }.padding(13).background(xpCream.opacity(0.6))
             if model.filteredItems.isEmpty {
                 VStack(spacing: 16) {
-                    Image(systemName: model.indexing ? "hourglass" : "photo.on.rectangle.angled").font(.system(size: 50, weight: .light)).foregroundStyle(xpBlue.opacity(0.55))
-                    Text(model.t(model.indexing ? "indexing" : "empty")).foregroundStyle(.secondary)
+                    Image(systemName: model.indexing || model.resultsUpdating ? "hourglass" : "photo.on.rectangle.angled").font(.system(size: 50, weight: .light)).foregroundStyle(xpBlue.opacity(0.55))
+                    Text(model.t(model.indexing || model.resultsUpdating ? "indexing" : "empty")).foregroundStyle(.secondary)
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 156), spacing: 18)], spacing: 20) {
-                        ForEach(Array(model.filteredItems.prefix(model.limit))) { item in MediaTile(item: item) }
+                        ForEach(model.filteredItems.prefix(model.limit)) { item in MediaTile(item: item) }
                     }.padding(18)
                     if model.filteredItems.count > model.limit {
                         Button { model.limit += 120 } label: { Label(model.t("more"), systemImage: "plus") }.buttonStyle(XPButtonStyle()).padding(.bottom, 22)
@@ -507,37 +507,76 @@ private struct PhotoYearRangeEditor: View {
     }
 }
 
+private final class ThumbnailCompletion: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<NSImage?, Never>?
+    private var completed = false
+    func register(_ value: CheckedContinuation<NSImage?, Never>) {
+        lock.lock()
+        if completed { lock.unlock(); value.resume(returning: nil) }
+        else { continuation = value; lock.unlock() }
+    }
+    func finish(_ image: NSImage?) {
+        lock.lock()
+        guard !completed else { lock.unlock(); return }
+        completed = true
+        let value = continuation; continuation = nil
+        lock.unlock()
+        value?.resume(returning: image)
+    }
+}
+
 private final class ThumbnailCache: @unchecked Sendable {
     static let shared = ThumbnailCache()
     let cache = NSCache<NSString, NSImage>()
-    init() { cache.countLimit = 350 }
+    let misses = NSCache<NSString, NSNumber>()
+    let limiter = AsyncWorkLimiter(limit: 3)
+    init() { cache.countLimit = 200; cache.totalCostLimit = 48 * 1024 * 1024; misses.countLimit = 1500 }
     func image(for item: RecoveredMedia) async -> NSImage? {
         let key = "\(item.url.path):\(item.size):\(item.modified.timeIntervalSince1970)"
+        guard !Task.isCancelled else { return nil }
         if let cached = cache.object(forKey: key as NSString) { return cached }
+        if misses.object(forKey: key as NSString) != nil { return nil }
+        guard await limiter.acquire() else { return nil }
+        let result: NSImage?
+        if Task.isCancelled { result = nil }
+        else if let cached = cache.object(forKey: key as NSString) { result = cached }
+        else if misses.object(forKey: key as NSString) != nil { result = nil }
+        else { result = await render(item) }
+        await limiter.release()
+        guard !Task.isCancelled else { return nil }
+        if let result { cache.setObject(result, forKey: key as NSString, cost: 340 * 340 * 4) }
+        else { misses.setObject(true, forKey: key as NSString) }
+        return result
+    }
+    private func render(_ item: RecoveredMedia) async -> NSImage? {
         if item.kind == .photo, let decoded = await PhotoRenderer.shared.thumbnail(for: item, maxPixelSize: 340) {
-            let image = NSImage(cgImage: decoded, size: .zero)
-            cache.setObject(image, forKey: key as NSString)
-            return image
+            return NSImage(cgImage: decoded, size: .zero)
         }
-        if item.kind == .video && ["mpg", "mpeg", "m2v"].contains(item.url.pathExtension.lowercased()),
+        guard !Task.isCancelled else { return nil }
+        let triedVideo = item.kind == .video && ["mpg", "mpeg", "m2v"].contains(item.url.pathExtension.lowercased())
+        if triedVideo,
            let decoded = await VideoDecoder.thumbnail(for: item, maxPixelSize: 340) {
-            let image = NSImage(cgImage: decoded, size: .zero)
-            cache.setObject(image, forKey: key as NSString)
-            return image
+            return NSImage(cgImage: decoded, size: .zero)
         }
-        let quickLook: NSImage? = await withCheckedContinuation { continuation in
-            let request = QLThumbnailGenerator.Request(fileAt: item.url, size: CGSize(width: 340, height: 250), scale: 1, representationTypes: .thumbnail)
-            QLThumbnailGenerator.shared.generateBestRepresentation(for: request) { result, _ in
-                let image = result?.nsImage
-                if let image { self.cache.setObject(image, forKey: key as NSString) }
-                continuation.resume(returning: image)
+        guard !Task.isCancelled else { return nil }
+        let request = QLThumbnailGenerator.Request(fileAt: item.url, size: CGSize(width: 340, height: 250), scale: 1, representationTypes: .thumbnail)
+        let completion = ThumbnailCompletion()
+        let quickLook: NSImage? = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                completion.register(continuation)
+                if Task.isCancelled { completion.finish(nil); return }
+                QLThumbnailGenerator.shared.generateBestRepresentation(for: request) { result, _ in completion.finish(result?.nsImage) }
+                if Task.isCancelled { QLThumbnailGenerator.shared.cancel(request); completion.finish(nil) }
             }
+        } onCancel: {
+            QLThumbnailGenerator.shared.cancel(request)
+            completion.finish(nil)
         }
+        guard !Task.isCancelled else { return nil }
         if let quickLook { return quickLook }
-        if item.kind == .video, let decoded = await VideoDecoder.thumbnail(for: item, maxPixelSize: 340) {
-            let image = NSImage(cgImage: decoded, size: .zero)
-            cache.setObject(image, forKey: key as NSString)
-            return image
+        if item.kind == .video && !triedVideo, let decoded = await VideoDecoder.thumbnail(for: item, maxPixelSize: 340) {
+            return NSImage(cgImage: decoded, size: .zero)
         }
         return nil
     }
@@ -546,7 +585,14 @@ private final class ThumbnailCache: @unchecked Sendable {
 @MainActor private final class TilePreview: ObservableObject {
     @Published var thumbnail: NSImage?
     @Published var loaded = false
-    func load(_ item: RecoveredMedia) async { thumbnail = await ThumbnailCache.shared.image(for: item); loaded = true }
+    private var generation = UUID()
+    func load(_ item: RecoveredMedia) async {
+        let token = UUID(); generation = token
+        let image = await ThumbnailCache.shared.image(for: item)
+        guard !Task.isCancelled, generation == token else { return }
+        thumbnail = image; loaded = true
+    }
+    func clear() { generation = UUID(); thumbnail = nil; loaded = false }
 }
 
 private struct MediaTile: View {
@@ -580,6 +626,7 @@ private struct MediaTile: View {
             HStack { Text(model.photoCatalog.facts(for: item)?.date ?? item.url.pathExtension.uppercased()); Spacer(); Text(formattedBytes(item.size)) }.font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary).help(model.t("tip_photo_date"))
         }
         .task(id: "\(item.id):\(item.size):\(item.modified.timeIntervalSince1970)") { await preview.load(item) }
+        .onDisappear { preview.clear() }
         .contextMenu {
             Button(model.t("files")) { model.openMedia(item) }
             Button(model.t("reveal")) { NSWorkspace.shared.activateFileViewerSelecting([item.url]) }

@@ -47,6 +47,15 @@ struct ComparisonSnapshot: Decodable {
 }
 
 enum ComparisonFiles {
+    struct Stamp: Equatable {
+        let size: Int
+        let modified: Date
+    }
+    static func stamp(_ job: URL) -> Stamp? {
+        guard let values = try? job.appendingPathComponent("現有檔案比對.json").resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
+              let size = values.fileSize, let modified = values.contentModificationDate else { return nil }
+        return Stamp(size: size, modified: modified)
+    }
     static func running(_ job: URL) -> Bool {
         let fd = open(job.appendingPathComponent("現有檔案比對.lock").path, O_RDWR | O_NOFOLLOW)
         guard fd >= 0 else { return false }
