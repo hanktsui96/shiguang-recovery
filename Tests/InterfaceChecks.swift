@@ -21,6 +21,23 @@ import Foundation
         model.search = "f1"; await model.waitForResults()
         precondition(model.limit == 120)
         model.search = ""; await model.waitForResults()
+        let first = model.openMedia(items[10])!, second = model.openMedia(items[15])!
+        precondition(first !== second && model.previewDocuments.count == 2)
+        model.movePreview(by: 1, in: first)
+        precondition(first.cursor.current == items[11] && second.cursor.current == items[15])
+        precondition(model.openMedia(items[15]) === second)
+        let duplicate = model.openMedia(items[15], newWindow: true)!
+        precondition(duplicate !== second && model.previewDocuments.count == 3)
+        model.closePreview(first); model.closePreview(duplicate)
+        precondition(second.isOpen && second.cursor.current == items[15])
+        model.closePreview(second)
+        let otherGallery = model.makeGallery()!
+        otherGallery.mediaFilter = .video; await otherGallery.waitForResults()
+        precondition(otherGallery.filteredItems == [items[121]] && model.mediaFilter == .all)
+        model.index = MediaIndex(items: [], bytes: 0); await otherGallery.waitForResults()
+        precondition(otherGallery.filteredItems.isEmpty)
+        model.index = MediaIndex(items: items, bytes: 26100); await model.waitForResults()
+        print("PASS: independent preview cursors, duplicate/focus/close and separate gallery filters tracking the existing index")
         model.openMedia(items[119]); model.movePreview(by: 1)
         precondition(model.previewItem == items[121] && model.browser?.offsets.count == 260)
         model.closePreview()
@@ -79,12 +96,29 @@ import Foundation
         precondition(reopened.previewItem == indexed[0])
         reopened.closePreview()
         precondition(reopened.previewItem == nil && reopened.section == .results && reopened.favorites.contains(indexed[0].id))
+        var fragment = indexed[0]
+        fragment.kind = .fragment; fragment.url = dir.appendingPathComponent("f120_mdat.MOV")
+        precondition(fragment.isVideoFile)
+        reopened.openMedia(fragment)
+        precondition(reopened.previewItem == fragment, "MOV fragments open inside the browser")
+        reopened.closePreview()
+        precondition(reopened.saveVisionLabels(["街道", "腳踏車"], model: "fixture", item: indexed[0], jobID: diskJob.id))
+        reopened.search = "腳踏車"; await reopened.waitForResults()
+        precondition(reopened.filteredItems == indexed)
+        other.refreshVisionLabels()
+        precondition(other.tags(for: indexed[0]) == ["街道", "腳踏車"])
+        var changed = indexed[0]; changed.size += 1
+        reopened.index = MediaIndex(items: [changed], bytes: changed.size)
+        await reopened.waitForResults()
+        precondition(reopened.filteredItems.isEmpty && reopened.tags(for: changed).isEmpty)
+        precondition(!reopened.saveVisionLabels(["過期"], model: "fixture", item: changed, jobID: diskJob.id))
+        print("PASS: MOV fragments stay in the app; visual tags persist by job, match gallery searches and expire when the file changes")
         print("PASS: opening a recovery folder selects Files; opening a media item presents the browser and closing returns to the same job")
         print("PASS: automatic pagination boundaries, filtered photo/video navigation during live refresh, skip fragments, return to grid position, favorite persistence and cross-window changes")
     }
     @MainActor static func main() async throws {
         let table = try JSONDecoder().decode(I18n.Table.self, from: Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1])))
-        let keys = ["start", "pause", "resume", "compare", "existing", "unmatched", "pending", "read_only", "scan", "files", "history", "scan_speed", "tip_scan_speed", "close", "preview_unavailable", "preview_excerpt", "preview_changed", "preview_needs_ffmpeg", "disk_access_help", "favorite_add", "favorite_remove", "favorites_only", "previous_media", "next_media", "file_info", "capture_date", "modified_date", "copy_file", "drag_to_copy"]
+        let keys = ["start", "pause", "resume", "compare", "existing", "unmatched", "pending", "read_only", "scan", "files", "history", "scan_speed", "tip_scan_speed", "close", "preview_unavailable", "preview_excerpt", "preview_changed", "preview_needs_ffmpeg", "disk_access_help", "favorite_add", "favorite_remove", "favorites_only", "previous_media", "next_media", "file_info", "capture_date", "modified_date", "copy_file", "drag_to_copy", "local_vision", "analyze_media", "vision_offline", "vision_no_model", "vision_failed", "play_pause", "play_position", "play_speed", "sound_volume", "mute_sound", "settings", "autoplay_on_open", "preview_window_size", "window_size_standard", "window_size_large", "recenter_preview", "open_new_window", "new_gallery_window", "tile_previews", "cancel"]
         for language in InterfaceLanguage.allCases {
             for key in keys {
                 let value = I18n.text(key, language: language, table: table)

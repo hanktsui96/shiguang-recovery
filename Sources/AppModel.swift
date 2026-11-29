@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import Combine
 import AppKit
 import UniformTypeIdentifiers
 
@@ -15,13 +16,27 @@ enum AppSection: String, CaseIterable, Identifiable {
     }
 }
 
+@MainActor final class MediaDocument: ObservableObject, Identifiable {
+    let id = UUID()
+    @Published var cursor: MediaBrowserCursor
+    @Published private(set) var isOpen = true
+    var revealOnClose = false
+    init(_ cursor: MediaBrowserCursor) { self.cursor = cursor }
+    func close() { isOpen = false }
+}
+
 @MainActor
 final class AppModel: ObservableObject {
     @Published private(set) var showingOpening: Bool
     weak var workspace: RecoveryWorkspace?
     private let preferences: UserDefaults
+    private var galleryFeeds = Set<AnyCancellable>()
+    private weak var gallerySource: AppModel?
+    private static let libraryEdit = PassthroughSubject<AppModel, Never>()
     private var favoritesRoot: URL?
     private let initialResultsFolder: URL?
+    private var pendingPreviewPath: String?
+    private var pendingGalleryReveal: String?
     private var browsedJobID: String?
     private(set) var workspaceLoaded = false
     @Published var section: AppSection = .scan
@@ -38,15 +53,10 @@ final class AppModel: ObservableObject {
     @Published var job: RecoveryConfig? {
         didSet {
             if job?.id != oldValue?.id || job?.jobPath != oldValue?.jobPath {
-                browser = nil; galleryAnchor = nil
-                favoritesRoot = job.map { config in
-                    // Directory enumeration uses physical paths (e.g. /private/var),
-                    // even when the recovery folder was opened through an alias.
-                    guard let path = realpath(config.jobPath, nil) else { return config.jobURL }
-                    defer { free(path) }
-                    return URL(fileURLWithPath: String(cString: path), isDirectory: true)
-                }
+                closeAllPreviews(); galleryAnchor = nil; pendingGalleryReveal = nil
+                favoritesRoot = job.map { URL(fileURLWithPath: Self.indexedPath($0.jobURL), isDirectory: true) }
                 favorites = savedFavorites()
+                refreshVisionLabels()
                 favoritesOnly = false
                 results = ResultsProjection()
                 limit = Self.pageSize
@@ -55,9 +65,13 @@ final class AppModel: ObservableObject {
         }
     }
     @Published var state: RecoveryState?
-    @Published private(set) var browser: MediaBrowserCursor?
+    @Published private(set) var previewDocuments: [MediaDocument] = []
+    @Published private(set) var activeDocument: MediaDocument?
+    var browser: MediaBrowserCursor? { activeDocument?.cursor }
+    @Published private(set) var previewOpenRequest = 0
     @Published private(set) var galleryAnchor: String?
     @Published private(set) var favorites: Set<String> = []
+    @Published private(set) var visionLabels: [String: MediaLabels] = [:] { didSet { libraryChanged() } }
     @Published var favoritesOnly = false { didSet { scheduleResults(resetPage: true) } }
     var previewItem: RecoveredMedia? { browser?.current }
     @Published var index = MediaIndex(items: [], bytes: 0) { didSet { mediaRevision &+= 1; libraryChanged() } }
@@ -116,7 +130,7 @@ final class AppModel: ObservableObject {
         if resetPage && limit != Self.pageSize { limit = Self.pageSize }
         resultsGeneration &+= 1
         let generation = resultsGeneration, revision = libraryRevision
-        let inputIndex = index, inputComparison = comparison, inputCatalog = photoCatalog, inputVideos = videoCatalog
+        let inputIndex = index, inputComparison = comparison, inputCatalog = photoCatalog, inputVideos = videoCatalog, inputLabels = visionLabels
         let filter = ResultsFilter(media: mediaFilter, existing: existingFilter, hideThumbnails: hideThumbnails, search: search,
             year: selectedYear, fromYear: yearStart, toYear: yearEnd, includeUnknown: includeUnknownDates,
             oldestFirst: oldestFirst, photosAllowed: job?.photos != false, videosAllowed: job?.videos != false,
@@ -128,9 +142,22 @@ final class AppModel: ObservableObject {
             if debounce { try? await Task.sleep(nanoseconds: 150_000_000) }
             else { await Task.yield() }
             guard !Task.isCancelled else { return }
-            let value = await engine.project(index: inputIndex, comparison: inputComparison, catalog: inputCatalog, videos: inputVideos, revision: revision, filter: filter)
+            let value = await engine.project(index: inputIndex, comparison: inputComparison, catalog: inputCatalog, videos: inputVideos,
+                                             labels: inputLabels, revision: revision, filter: filter)
             guard let self, !Task.isCancelled, self.resultsGeneration == generation, let value else { return }
             self.results = value; self.resultsUpdating = false; self.resultsTask = nil
+            if let id = self.pendingGalleryReveal, !self.index.items.isEmpty {
+                self.revealInGallery(id)
+                self.pendingGalleryReveal = nil
+            }
+            if let path = self.pendingPreviewPath, self.browsedJobID == self.job?.id, !self.index.items.isEmpty {
+                self.pendingPreviewPath = nil
+                let visible = value.previewPositions[path].map { value.items[value.previewOffsets[$0]] }
+                if let item = visible ?? self.index.items.first(where: { $0.id == path }) {
+                    self.openMedia(item, bringForward: self.previewItem?.id != item.id)
+                    self.activeDocument?.revealOnClose = true
+                }
+            }
         }
     }
     func waitForResults() async {
@@ -147,29 +174,57 @@ final class AppModel: ObservableObject {
     func decorative(_ key: String) -> String { martianMode ? MartianProfile.decorate(t(key)) : t(key) }
     func chooseLanguage(_ value: InterfaceLanguage) { language = value; martianMode = false }
     func chooseMartian(_ value: MartianProfile) { language = value.language; martianMode = true }
-    func openMedia(_ item: RecoveredMedia) {
-        guard item.kind == .photo || item.kind == .video else { NSWorkspace.shared.open(item.url); return }
-        galleryAnchor = nil
+    @discardableResult func openMedia(_ item: RecoveredMedia, bringForward: Bool = true, newWindow: Bool = false) -> MediaDocument? {
+        guard item.kind != .all else { return nil }
+        pendingPreviewPath = nil; pendingGalleryReveal = nil; galleryAnchor = nil
+        let cursor: MediaBrowserCursor
         if let position = results.previewPositions[item.id] {
-            browser = MediaBrowserCursor(items: results.items, offsets: results.previewOffsets, position: position,
-                                         favoritesOnly: favoritesOnly, openedID: item.id)
+            cursor = MediaBrowserCursor(items: results.items, offsets: results.previewOffsets, position: position,
+                                        favoritesOnly: favoritesOnly, openedID: item.id)
         } else {
-            browser = MediaBrowserCursor(items: [item], offsets: [0], position: 0, favoritesOnly: favoritesOnly, openedID: item.id)
+            cursor = MediaBrowserCursor(items: [item], offsets: [0], position: 0, favoritesOnly: favoritesOnly, openedID: item.id)
+        }
+        let document: MediaDocument
+        if !newWindow, let existing = previewDocuments.last(where: { $0.cursor.current.id == item.id }) {
+            document = existing
+            if !bringForward { existing.cursor = cursor }
+        } else {
+            document = MediaDocument(cursor)
+            previewDocuments.append(document)
+        }
+        if bringForward || activeDocument == nil { focusPreview(document) }
+        if bringForward { previewOpenRequest &+= 1 }
+        return document
+    }
+    func focusPreview(_ document: MediaDocument) {
+        if document.isOpen && activeDocument !== document { activeDocument = document }
+    }
+    func movePreview(by step: Int, in requested: MediaDocument? = nil) {
+        guard let doc = requested ?? activeDocument, doc.isOpen,
+              (step == -1 && doc.cursor.hasPrevious) || (step == 1 && doc.cursor.hasNext) else { return }
+        doc.cursor.position += step
+    }
+    func closePreview(_ requested: MediaDocument? = nil) {
+        guard let doc = requested ?? activeDocument, doc.isOpen else { return }
+        let cursor = doc.cursor, id = cursor.current.id
+        doc.close()
+        previewDocuments.removeAll { $0 === doc }
+        if activeDocument === doc { activeDocument = previewDocuments.last }
+        if pendingPreviewPath == id { pendingPreviewPath = nil }
+        if doc.revealOnClose || id != cursor.openedID {
+            if results.previewPositions[id] == nil && (indexing || resultsUpdating) { pendingGalleryReveal = id }
+            else { revealInGallery(id) }
         }
     }
-    func movePreview(by step: Int) {
-        guard let cursor = browser, (step == -1 && cursor.hasPrevious) || (step == 1 && cursor.hasNext) else { return }
-        browser?.position += step
+    private func closeAllPreviews() {
+        for doc in previewDocuments { doc.close() }
+        previewDocuments = []; activeDocument = nil
     }
-    func closePreview() {
-        guard let cursor = browser else { return }
-        browser = nil
-        let id = cursor.current.id
-        if id != cursor.openedID, let position = results.previewPositions[id] {
-            let page = results.previewOffsets[position] / Self.pageSize + 1
-            if page * Self.pageSize > limit { limit = page * Self.pageSize }
-            galleryAnchor = id
-        }
+    private func revealInGallery(_ id: String) {
+        guard let position = results.previewPositions[id] else { return }
+        let page = results.previewOffsets[position] / Self.pageSize + 1
+        if page * Self.pageSize > limit { limit = page * Self.pageSize }
+        galleryAnchor = id
     }
     func loadNextPage(after boundary: Int) {
         guard !resultsUpdating, boundary == limit, boundary < results.items.count else { return }
@@ -188,15 +243,7 @@ final class AppModel: ObservableObject {
         let saved = savedFavorites()
         if saved != favorites {
             favorites = saved
-            if var cursor = browser, cursor.favoritesOnly {
-                let currentOffset = cursor.offsets[cursor.position]
-                cursor.offsets = cursor.offsets.filter { saved.contains(cursor.items[$0].id) }
-                if cursor.offsets.isEmpty { browser = nil }
-                else {
-                    cursor.position = cursor.offsets.firstIndex { $0 >= currentOffset } ?? (cursor.offsets.count - 1)
-                    browser = cursor
-                }
-            }
+            reconcileFavoritePreviews()
             if favoritesOnly { scheduleResults() }
         }
     }
@@ -212,14 +259,47 @@ final class AppModel: ObservableObject {
                 if removing { preferences.removeObject(forKey: key) } else { preferences.set(true, forKey: key) }
             }
         }
-        if removing, var cursor = browser, cursor.favoritesOnly, cursor.current.id == id {
-            cursor.offsets.remove(at: cursor.position)
-            if cursor.offsets.isEmpty { browser = nil }
-            else { cursor.position = min(cursor.position, cursor.offsets.count - 1); browser = cursor }
-        }
+        if removing { reconcileFavoritePreviews() }
+        if job != nil { Self.libraryEdit.send(self) }
         if favoritesOnly { scheduleResults() }
     }
+    private func reconcileFavoritePreviews() {
+        for doc in previewDocuments where doc.cursor.favoritesOnly {
+            var cursor = doc.cursor
+            let current = cursor.offsets[cursor.position]
+            cursor.offsets.removeAll { !favorites.contains(cursor.items[$0].id) }
+            if cursor.offsets.isEmpty { closePreview(doc); continue }
+            cursor.position = cursor.offsets.firstIndex { $0 >= current } ?? cursor.offsets.count - 1
+            doc.cursor = cursor
+        }
+    }
     func match(for item: RecoveredMedia) -> FileComparison? { comparison?.record(for: item) }
+    func tags(for item: RecoveredMedia) -> [String] {
+        guard let record = visionLabels[item.id], record.applies(to: item) else { return [] }
+        return record.tags
+    }
+    func refreshVisionLabels() {
+        var loaded: [String: MediaLabels] = [:]
+        if let job, let favoritesRoot {
+            let prefix = "mediaLabels." + job.id + "/"
+            for (key, value) in preferences.dictionaryRepresentation() where key.hasPrefix(prefix) {
+                if let data = value as? Data, let record = try? JSONDecoder().decode(MediaLabels.self, from: data) {
+                    loaded[favoritesRoot.appendingPathComponent(String(key.dropFirst(prefix.count))).path] = record
+                }
+            }
+        }
+        if loaded != visionLabels { visionLabels = loaded }
+    }
+    @discardableResult func saveVisionLabels(_ tags: [String], model: String, item: RecoveredMedia, jobID: String) -> Bool {
+        guard job?.id == jobID, let root = favoritesRoot, item.isCurrentFile,
+              item.id.hasPrefix(root.path + "/"), !tags.isEmpty else { return false }
+        let record = MediaLabels(tags: tags, model: model, size: item.size, modified: item.modified.timeIntervalSince1970)
+        guard let data = try? JSONEncoder().encode(record) else { return false }
+        preferences.set(data, forKey: "mediaLabels." + jobID + "/" + String(item.id.dropFirst(root.path.count + 1)))
+        visionLabels[item.id] = record
+        Self.libraryEdit.send(self)
+        return true
+    }
     func matchStatus(_ item: RecoveredMedia) -> String { match(for: item)?.status ?? "pending" }
     func mediaDate(for item: RecoveredMedia) -> String? {
         item.kind == .video ? videoCatalog.facts(for: item)?.date : photoCatalog.facts(for: item)?.date
@@ -250,16 +330,51 @@ final class AppModel: ObservableObject {
     var canStart: Bool { !demoMode && job == nil && !busy && !comparisonRunning && source != nil && (photos || videos) }
     var destinationLabel: String { destination.lastPathComponent }
 
-    init(openingDefaults: UserDefaults = .standard, emptyWorkspace: Bool = false, initialResultsFolder: URL? = nil) {
+    // Directory enumeration reports physical paths, including /private/var on macOS.
+    private static func indexedPath(_ url: URL) -> String {
+        guard let path = realpath(url.path, nil) else { return url.path }
+        defer { free(path) }
+        return String(cString: path)
+    }
+
+    init(openingDefaults: UserDefaults = .standard, emptyWorkspace: Bool = false, initialResultsFolder: URL? = nil, initialMedia: URL? = nil) {
         self.preferences = openingDefaults
         self.initialResultsFolder = initialResultsFolder
+        if initialResultsFolder != nil { pendingPreviewPath = initialMedia.map(Self.indexedPath) }
         showingOpening = !emptyWorkspace && !openingDefaults.bool(forKey: "didFinishSummerOpening")
+        Self.libraryEdit.sink { [weak self] source in
+            guard let self, self !== source, self.job?.id == source.job?.id else { return }
+            self.refreshFavorites(); self.refreshVisionLabels()
+        }.store(in: &galleryFeeds)
         if emptyWorkspace { workspaceLoaded = true }
         else if !showingOpening { loadWorkspace() }
     }
 
+    // Secondary galleries share the existing index and live scan updates. Each
+    // has its own filters, scroll position and media windows.
+    func makeGallery() -> AppModel? {
+        guard let config = job else { return nil }
+        let gallery = AppModel(openingDefaults: preferences, emptyWorkspace: true)
+        gallery.gallerySource = self
+        gallery.browsedJobID = config.id
+        gallery.job = config; gallery.section = .results
+        func follow<Value>(_ stream: Published<Value>.Publisher, _ key: ReferenceWritableKeyPath<AppModel, Value>) {
+            stream.sink { [weak self, weak gallery] value in
+                if self?.job?.id == config.id { gallery?[keyPath: key] = value }
+            }.store(in: &gallery.galleryFeeds)
+        }
+        follow($state, \.state); follow($index, \.index); follow($comparison, \.comparison)
+        follow($photoCatalog, \.photoCatalog); follow($videoCatalog, \.videoCatalog)
+        follow($language, \.language); follow($martianMode, \.martianMode)
+        gallery.existingFilter = existingFilter; gallery.mediaFilter = mediaFilter
+        gallery.hideThumbnails = hideThumbnails; gallery.search = search; gallery.selectedYear = selectedYear
+        gallery.yearStart = yearStart; gallery.yearEnd = yearEnd; gallery.includeUnknownDates = includeUnknownDates
+        gallery.oldestFirst = oldestFirst; gallery.favoritesOnly = favoritesOnly
+        return gallery
+    }
+
     func replayOpening() {
-        browser = nil
+        closeAllPreviews()
         preferences.removeObject(forKey: "didFinishSummerOpening")
         showingOpening = true
     }
@@ -296,6 +411,15 @@ final class AppModel: ObservableObject {
                 remember(config)
                 loadJob(config)
                 mediaFilter = .all
+                if let path = pendingPreviewPath, let root = favoritesRoot,
+                   path.hasPrefix(root.path + "/"), path.dropFirst(root.path.count + 1).split(separator: "/").first?.hasPrefix("recup_dir.") == true,
+                   let item = MediaIndex.recoveredFile(at: URL(fileURLWithPath: path)) {
+                    mediaFilter = item.kind
+                    openMedia(item)
+                    // Show the file immediately. Attach its neighbours when the album has finished indexing.
+                    pendingPreviewPath = item.id
+                    activeDocument?.revealOnClose = true
+                }
             } catch {
                 self.error = error.localizedDescription
             }
@@ -757,8 +881,13 @@ final class AppModel: ObservableObject {
             cataloging = false
         }
     }
-    func refreshVideoCatalog() {
-        guard !demoMode, !loadingSavedCatalogs, !videoCataloging, [.all, .video].contains(mediaFilter), let job else { return }
+    func refreshVideoCatalog(forGallery: Bool = false) {
+        guard forGallery || [.all, .video].contains(mediaFilter) else { return }
+        if let source = gallerySource, source.job?.id == job?.id {
+            source.refreshVideoCatalog(forGallery: true)
+            return
+        }
+        guard !demoMode, !loadingSavedCatalogs, !videoCataloging, let job else { return }
         let signature = "\(job.id):\(mediaRevision)"
         guard lastVideoCatalogSignature != signature else { return }
         lastVideoCatalogSignature = signature

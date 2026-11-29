@@ -1,6 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 import Foundation
 
+struct MediaLabels: Codable, Equatable {
+    let tags: [String]
+    let model: String
+    let size: Int64
+    let modified: TimeInterval
+    func applies(to item: RecoveredMedia) -> Bool {
+        size == item.size && abs(modified - item.modified.timeIntervalSince1970) < 0.002
+    }
+}
+
 struct ResultsFilter: Equatable {
     var media: MediaKind
     var existing: ExistingFilter
@@ -47,6 +57,7 @@ actor ResultsEngine {
         let id: String
         let status: String
         let name: String
+        let tags: [String]
         let date: String?
         let year: Int?
     }
@@ -54,7 +65,7 @@ actor ResultsEngine {
     private var rows: [Row] = []
     private var orderedMedia: [MediaKind: [Row]] = [:]
 
-    func project(index: MediaIndex, comparison: ComparisonSnapshot?, catalog: PhotoCatalog, videos: VideoCatalog,
+    func project(index: MediaIndex, comparison: ComparisonSnapshot?, catalog: PhotoCatalog, videos: VideoCatalog, labels: [String: MediaLabels] = [:],
                  revision requested: Int, filter: ResultsFilter) -> ResultsProjection? {
         do {
             try Task.checkCancellation()
@@ -71,7 +82,9 @@ actor ResultsEngine {
                     let videoFacts = video?.valid(for: item) == true ? video : nil
                     let date = item.kind == .video ? videoFacts?.date : facts?.date
                     let year = item.kind == .video ? videoFacts?.year : facts?.year
-                    next.append(Row(item: item, id: id, status: status, name: item.name, date: date, year: year))
+                    let label = labels[id]
+                    next.append(Row(item: item, id: id, status: status, name: item.name,
+                                    tags: label?.applies(to: item) == true ? label!.tags : [], date: date, year: year))
                 }
                 try Task.checkCancellation()
                 rows = next; orderedMedia.removeAll(); revision = requested
@@ -107,7 +120,8 @@ actor ResultsEngine {
                 case .pending: if row.status != "pending" && row.status != "error" { continue }
                 }
                 guard (filter.photosAllowed || item.kind != .photo), (filter.videosAllowed || item.kind != .video),
-                      filter.search.isEmpty || row.name.localizedCaseInsensitiveContains(filter.search) else { continue }
+                      filter.search.isEmpty || row.name.localizedCaseInsensitiveContains(filter.search)
+                        || row.tags.contains(where: { $0.localizedCaseInsensitiveContains(filter.search) }) else { continue }
                 if let year = row.year { years.insert(year) }
                 if let year = filter.year {
                     guard year == 0 ? row.year == nil : row.year == year else { continue }
@@ -116,7 +130,7 @@ actor ResultsEngine {
                     if let year = row.year { if year < from || year > to { continue } }
                     else if !filter.includeUnknown { continue }
                 }
-                if item.kind == .photo || item.kind == .video {
+                if item.kind == .photo || item.kind == .video || filter.media == .fragment {
                     result.previewPositions[row.id] = result.previewOffsets.count
                     result.previewOffsets.append(result.items.count)
                 }

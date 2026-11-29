@@ -15,4 +15,8 @@ The Swift application and helper are also provided under GPL-2.0-or-later.
 
 ## Optional FFmpeg
 
-M2TS/MTS/TS compatibility previews may invoke a separately installed Homebrew FFmpeg executable. FFmpeg is optional and is not distributed in this application or its source archive. Its codecs, build options and licensing depend on the user’s installation. The application passes local media through a pipe to produce a bounded temporary preview.
+Compatibility decoding may invoke a separately installed Homebrew FFmpeg executable. FFmpeg is optional and is not distributed in this application or its source archive. Its codecs, build options and licensing depend on the user's installation. The app passes a bounded private input through a read-only descriptor with restricted protocols and demuxers to create temporary playback copies or previews.
+
+## Optional Ollama
+
+Local visual labels use a separately managed Ollama service and vision model on this Mac. Neither Ollama nor model weights are bundled or automatically downloaded.

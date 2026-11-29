@@ -6,14 +6,16 @@ enum VideoPreviewError: Error {
     case changed, decoderMissing, unreadable, timedOut
 }
 
-/// A short local proxy or a single frame. Its files live as long as the player needs them.
+/// A private playback copy or thumbnail. The player owns its lifetime.
 final class TransportPreview {
     enum Output {
-        case clip
+        case movie, clip
         case thumbnail(Int)
     }
 
     static let clipSeconds = 20
+    static let fullInputLimit = 128 * 1024 * 1024
+    private static let fullOutputLimit = 96 * 1024 * 1024
     static var decoderURL: URL? {
         ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"].first {
             FileManager.default.isExecutableFile(atPath: $0)
@@ -21,10 +23,17 @@ final class TransportPreview {
     }
 
     let url: URL
+    let isExcerpt: Bool
     private let folder: URL
-    private init(clip: Bool) throws {
+    private init(output: Output) throws {
+        let filename: String
+        switch output {
+        case .movie: isExcerpt = false; filename = "preview.mp4"
+        case .clip: isExcerpt = true; filename = "preview.mp4"
+        case .thumbnail: isExcerpt = false; filename = "frame.jpg"
+        }
         folder = FileManager.default.temporaryDirectory.appendingPathComponent("shiguang-preview-" + UUID().uuidString, isDirectory: true)
-        url = folder.appendingPathComponent(clip ? "preview.mp4" : "frame.jpg")
+        url = folder.appendingPathComponent(filename)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
     }
     deinit { try? FileManager.default.removeItem(at: folder) }
@@ -54,15 +63,19 @@ final class TransportPreview {
               initial.st_ino == current.st_ino, item.matchesFile(current) else { throw VideoPreviewError.changed }
     }
 
-    private static func convert(with decoder: URL, input: URL, output: URL, options: [String], timeout: Duration) async throws -> Bool {
+    private static func convert(with decoder: URL, input: URL, formats: String, output: URL, options: [String], timeout: Duration) async throws -> Bool {
         try Task.checkCancellation()
         let reader = try FileHandle(forReadingFrom: input)
         defer { try? reader.close() }
         let process = Process()
         process.executableURL = decoder
+        // Seekable stdin handles AVI indexes and end-of-file QuickTime metadata. Only
+        // the private input descriptor is available, including to nested demuxers.
+        let inputOptions = formats == "mpegts" ? ["-protocol_whitelist", "pipe", "-f", "mpegts", "-i", "pipe:0"]
+            : ["-protocol_whitelist", "fd", "-format_whitelist", formats, "-i", "fd:"]
         process.arguments = ["-nostdin", "-nostats", "-v", "error", "-y", "-fflags", "+genpts+discardcorrupt",
-                             "-protocol_whitelist", "pipe", "-probesize", "8388608", "-analyzeduration", "3000000",
-                             "-threads", "2", "-f", "mpegts", "-i", "pipe:0", "-map", "0:v:0", "-sn", "-dn",
+                             "-probesize", "8388608", "-analyzeduration", "3000000", "-threads", "2"] + inputOptions +
+                            ["-map", "0:v:0", "-sn", "-dn",
                              "-map_metadata", "-1", "-filter_threads", "1"] + options + [output.path]
         process.standardInput = reader
         process.standardOutput = FileHandle.nullDevice
@@ -88,32 +101,46 @@ final class TransportPreview {
         try Task.checkCancellation()
         guard item.isCurrentFile else { throw VideoPreviewError.changed }
         guard let decoder = decoderURL else { throw VideoPreviewError.decoderMissing }
-        let isClip: Bool
+        guard var formats = MediaIndex.videoDemuxers[item.url.pathExtension.lowercased()] else { throw VideoPreviewError.unreadable }
+        // PhotoRec 7.2 can name RIFF/CDXA files .avi, including VCD tracks.
+        if formats == "avi", MediaIndex.isVCD(item.url) { formats = "mpeg,mpegvideo" }
+        let video: Bool
+        let inputLimit: Int
+        let deadline: Duration
         let options: [String]
         switch output {
-        case .clip:
-            isClip = true
-            options = ["-t", String(clipSeconds), "-vf", "scale=w='min(960,iw)':h='min(540,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1",
+        case .movie, .clip:
+            video = true
+            let caps: [String]
+            let outputLimit: Int
+            if case .movie = output {
+                guard item.size <= fullInputLimit else { throw VideoPreviewError.unreadable }
+                caps = []; inputLimit = fullInputLimit; outputLimit = fullOutputLimit; deadline = .seconds(30)
+            } else {
+                caps = ["-t", String(clipSeconds)]; inputLimit = 32 * 1024 * 1024; outputLimit = 12 * 1024 * 1024; deadline = .seconds(30)
+            }
+            options = caps + ["-vf", "scale=w='min(960,iw)':h='min(540,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
                        "-fps_mode", "vfr", "-c:v", "libx264", "-threads", "2", "-preset", "veryfast", "-crf", "22",
-                       "-pix_fmt", "yuv420p", "-fs", "12582912", "-movflags", "+faststart", "-f", "mp4"]
+                       "-pix_fmt", "yuv420p", "-fs", String(outputLimit), "-movflags", "+faststart", "-f", "mp4"]
         case .thumbnail(let requested):
-            isClip = false
+            video = false; inputLimit = 8 * 1024 * 1024; deadline = .seconds(8)
             let size = max(2, min(4096, requested))
             options = ["-an", "-frames:v", "1", "-vf", "scale=w='min(\(size),iw)':h='min(\(size),ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
                        "-c:v", "mjpeg", "-threads", "1", "-q:v", "3", "-f", "image2", "-update", "1"]
         }
-        let preview = try TransportPreview(clip: isClip)
-        let input = preview.folder.appendingPathComponent("prefix.ts")
+        let preview = try TransportPreview(output: output)
+        let input = preview.folder.appendingPathComponent("input")
         defer { try? FileManager.default.removeItem(at: input) }
-        try copyPrefix(of: item, to: input, limit: (isClip ? 32 : 8) * 1024 * 1024)
-        let audio = isClip ? ["-map", "0:a:0?", "-c:a", "aac", "-ac", "2", "-b:a", "128k"] : []
-        var converted = try await convert(with: decoder, input: input, output: preview.url, options: audio + options, timeout: .seconds(isClip ? 30 : 8))
-        if !converted && isClip && item.isCurrentFile {
+        try copyPrefix(of: item, to: input, limit: inputLimit)
+        let audio = video ? ["-map", "0:a:0?", "-c:a", "aac", "-ac", "2", "-b:a", "128k"] : []
+        var converted = try await convert(with: decoder, input: input, formats: formats, output: preview.url, options: audio + options, timeout: deadline)
+        if !converted && video && item.isCurrentFile {
             // A damaged audio track can still accompany decodable video.
-            converted = try await convert(with: decoder, input: input, output: preview.url, options: ["-an"] + options, timeout: .seconds(30))
+            converted = try await convert(with: decoder, input: input, formats: formats, output: preview.url, options: ["-an"] + options, timeout: deadline)
         }
         guard item.isCurrentFile else { throw VideoPreviewError.changed }
-        guard converted else { throw VideoPreviewError.unreadable }
+        guard converted, let bytes = try preview.url.resourceValues(forKeys: [.fileSizeKey]).fileSize, bytes > 0 else { throw VideoPreviewError.unreadable }
+        if case .movie = output, bytes >= fullOutputLimit - 1024 * 1024 { throw VideoPreviewError.unreadable }
         return preview
     }
 }

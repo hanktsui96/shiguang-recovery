@@ -40,6 +40,19 @@ class Checks(unittest.TestCase):
         self.assertEqual(j['existing'],1);self.assertEqual(j['sourceCount'],1)
         self.assertEqual(original.read_bytes(),content);self.assertEqual(copied.read_bytes(),content)
         self.assertEqual(self.checkpoint,hashlib.sha256((self.job/'photorec.ses').read_bytes()).hexdigest())
+    def test_vcd_dat_is_compared_but_unrelated_dat_is_excluded(self):
+        video = b'RIFF' + bytes(4) + b'CDXA' + bytes(100)
+        (self.source/'AVSEQ01.DAT').write_bytes(video)
+        (self.source/'preferences.dat').write_bytes(b'ordinary data' * 12)
+        found = self.job / 'recup_dir.1' / 'f1.mpg'
+        found.write_bytes(video)
+        (self.job/'recup_dir.1/data.dat').write_bytes(b'ordinary data' * 12)
+        self.comparator().run()
+        result = self.snapshot()
+        self.assertEqual(result['sourceCount'], 1)
+        self.assertEqual(result['files'][str(found)]['status'], 'existing')
+        self.assertEqual(len(result['files']), 1)
+
     def test_unreadable_stays_visible(self):
         original=self.source/'a.jpg';original.write_bytes(b'x'*300000)
         copied=self.job/'recup_dir.1/f1.jpg';copied.write_bytes(original.read_bytes())

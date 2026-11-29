@@ -5,14 +5,14 @@ import ImageIO
 
 struct PreparedVideo {
     let asset: AVURLAsset
-    let excerpt: TransportPreview?
+    let proxy: TransportPreview?
 }
 
 enum VideoDecoder {
-    private static let transportThumbnails = AsyncWorkLimiter(limit: 1)
+    private static let compatibilityThumbnails = AsyncWorkLimiter(limit: 1)
 
     static func isTransport(_ item: RecoveredMedia) -> Bool {
-        ["m2ts", "mts", "ts"].contains(item.url.pathExtension.lowercased())
+        MediaIndex.videoDemuxers[item.url.pathExtension.lowercased()] == "mpegts"
     }
 
     static func playableAsset(for item: RecoveredMedia) async throws -> AVURLAsset {
@@ -47,14 +47,16 @@ enum VideoDecoder {
         }
     }
 
-    // A transport stream can report isPlayable without providing a decodable picture.
-    // Give native playback first choice, including full-length seeking when available.
-    private static func nativeTransport(_ item: RecoveredMedia, pixelSize: Int, checkTimeline: Bool = false) async throws -> (AVURLAsset, CGImage) {
+    // Some older containers report isPlayable even when the picture cannot decode.
+    private static func checkedNative(_ item: RecoveredMedia, pixelSize: Int, checkTimeline: Bool = false) async throws -> (AVURLAsset, CGImage) {
         try await withThrowingTaskGroup(of: (AVURLAsset, CGImage).self) { tasks in
             tasks.addTask {
                 let asset = try await playableAsset(for: item)
                 let image = try await frame(of: asset, maxPixelSize: pixelSize)
-                if checkTimeline { try await verifyTimeline(of: asset) }
+                if checkTimeline {
+                    let ext = item.url.pathExtension.lowercased()
+                    try await verifyTimeline(of: asset, testPlayback: !["mp4", "m4v"].contains(ext))
+                }
                 return (asset, image)
             }
             tasks.addTask {
@@ -67,9 +69,9 @@ enum VideoDecoder {
         }
     }
 
-    private static func verifyTimeline(of asset: AVURLAsset) async throws {
+    private static func verifyTimeline(of asset: AVURLAsset, testPlayback: Bool) async throws {
         guard let track = try await asset.loadTracks(withMediaType: .video).first else { throw VideoPreviewError.unreadable }
-        if let range = try? await track.load(.timeRange), range.isValid,
+        if !testPlayback, let range = try? await track.load(.timeRange), range.isValid,
            range.duration.isNumeric, range.duration.seconds > 0 { return }
         // Carved streams sometimes expose a still frame and report readyToPlay,
         // then immediately stop at time zero. Test these ambiguous tracks silently.
@@ -86,36 +88,40 @@ enum VideoDecoder {
         let deadline = ContinuousClock.now.advanced(by: .seconds(1))
         while ContinuousClock.now < deadline && item.status == .readyToPlay {
             try await Task.sleep(for: .milliseconds(50))
-            if player.currentTime().seconds - (start.isFinite ? start : 0) > 0.025 { return }
+            if player.currentTime().seconds - (start.isFinite ? start : 0) > 0.10 { return }
         }
         throw VideoPreviewError.unreadable
     }
 
     static func prepare(for item: RecoveredMedia, compatibilityOnly: Bool = false) async throws -> PreparedVideo {
-        guard isTransport(item) else { return PreparedVideo(asset: try await playableAsset(for: item), excerpt: nil) }
-        if !compatibilityOnly, let (asset, _) = try? await nativeTransport(item, pixelSize: 16, checkTimeline: true) {
-            return PreparedVideo(asset: asset, excerpt: nil)
+        guard item.isCurrentFile else { throw VideoPreviewError.changed }
+        if !compatibilityOnly, let (asset, _) = try? await checkedNative(item, pixelSize: 16, checkTimeline: true) {
+            return PreparedVideo(asset: asset, proxy: nil)
         }
         try Task.checkCancellation()
-        let excerpt = try await TransportPreview.render(item, as: .clip)
-        let asset = try await nativeAsset(at: excerpt.url)
+        var copy: TransportPreview?
+        if !isTransport(item), item.size <= TransportPreview.fullInputLimit {
+            do { copy = try await TransportPreview.render(item, as: .movie) }
+            catch VideoPreviewError.unreadable { }
+            catch VideoPreviewError.timedOut { }
+        }
+        let proxy: TransportPreview
+        if let copy { proxy = copy }
+        else { proxy = try await TransportPreview.render(item, as: .clip) }
+        let asset = try await nativeAsset(at: proxy.url)
         _ = try await frame(of: asset, maxPixelSize: 16)
-        return PreparedVideo(asset: asset, excerpt: excerpt)
+        return PreparedVideo(asset: asset, proxy: proxy)
     }
 
     static func thumbnail(for item: RecoveredMedia, maxPixelSize: Int) async -> CGImage? {
-        guard isTransport(item) else {
-            guard let asset = try? await playableAsset(for: item) else { return nil }
-            return try? await frame(of: asset, maxPixelSize: maxPixelSize)
-        }
-        if let (_, image) = try? await nativeTransport(item, pixelSize: maxPixelSize) { return image }
-        guard !Task.isCancelled, await transportThumbnails.acquire() else { return nil }
-        let image = await transportThumbnail(for: item, maxPixelSize: maxPixelSize)
-        await transportThumbnails.release()
+        if let (_, image) = try? await checkedNative(item, pixelSize: maxPixelSize) { return image }
+        guard !Task.isCancelled, await compatibilityThumbnails.acquire() else { return nil }
+        let image = await compatibilityThumbnail(for: item, maxPixelSize: maxPixelSize)
+        await compatibilityThumbnails.release()
         return image
     }
 
-    private static func transportThumbnail(for item: RecoveredMedia, maxPixelSize: Int) async -> CGImage? {
+    private static func compatibilityThumbnail(for item: RecoveredMedia, maxPixelSize: Int) async -> CGImage? {
         guard let preview = try? await TransportPreview.render(item, as: .thumbnail(maxPixelSize)) else { return nil }
         return withExtendedLifetime(preview) {
             guard let source = CGImageSourceCreateWithURL(preview.url as CFURL, nil) else { return nil }

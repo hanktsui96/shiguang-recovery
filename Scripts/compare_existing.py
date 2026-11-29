@@ -17,7 +17,7 @@ import time
 import uuid
 
 PHOTOS = set('jpg jpeg png heic heif gif tif tiff bmp webp jp2 cr2 cr3 crw nef arw dng orf rw2 raf mrw x3f pef sr2'.split())
-VIDEOS = set('mov mp4 m4v avi mkv mpg mpeg m2ts mts ts m2t tod 3gp 3g2 flv wmv asf webm'.split())
+VIDEOS = set('avi divx flv asf wmv dv dif rm rmvb mkv webm mov qt mp4 m4v 3gp 3gpp 3g2 3gpp2 f4v mpg mpeg mpe m1v m2v m2p vob dat mod m2ts mts mt2s ts m2t tod'.split())
 SKIP_DIRS = {'.Trashes', '.Trash', '.Spotlight-V100', '.fseventsd', '.TemporaryItems', '.DocumentRevisions-V100'}
 SNAPSHOT = '現有檔案比對.json'
 STOP_FILE = '停止檔案比對'
@@ -26,6 +26,22 @@ LOCK_FILE = '現有檔案比對.lock'
 
 class StopComparison(Exception):
     pass
+
+
+def is_media(path):
+    ext = path.suffix.lower().lstrip('.')
+    if ext != 'dat':
+        return ext in PHOTOS or ext in VIDEOS
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return False
+        header = os.read(fd, 24)
+        return len(header) == 24 and (
+            (header[:4] == b'RIFF' and header[8:12] == b'CDXA')
+            or (header[:4] == bytes((0, 0, 1, 0xba)) and (header[4] >> 4 == 2 or header[4] >> 6 == 1)))
+    finally:
+        os.close(fd)
 
 
 def disk_plist(*args):
@@ -216,9 +232,11 @@ class Comparator:
                 dirs[:] = [d for d in dirs if d not in SKIP_DIRS and not (Path(directory) / d).is_symlink()]
                 for name in names:
                     path = Path(directory) / name
-                    if path.suffix.lower().lstrip('.') not in PHOTOS | VIDEOS or path.is_symlink():
+                    if path.is_symlink():
                         continue
                     try:
+                        if not is_media(path):
+                            continue
                         size, mtime, inode = file_stamp(path)
                         if size <= 0:
                             continue
@@ -274,13 +292,14 @@ class Comparator:
                 dirs[:] = [d for d in dirs if not (Path(directory) / d).is_symlink()]
                 for name in files:
                     path = Path(directory) / name
-                    ext = path.suffix.lower().lstrip('.')
-                    if ext not in PHOTOS | VIDEOS or path.is_symlink():
+                    if path.is_symlink():
                         continue
                     try:
+                        if not is_media(path):
+                            continue
                         stamp = file_stamp(path)
                         if stamp[0] > 0:
-                            items.append((path, stamp, ext in PHOTOS))
+                            items.append((path, stamp, path.suffix.lower().lstrip('.') in PHOTOS))
                     except OSError:
                         pass
         # Photos first, then short videos. Large clips never block early photos.

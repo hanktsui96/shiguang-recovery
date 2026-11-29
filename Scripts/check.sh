@@ -25,7 +25,10 @@ build/DiskAccessChecks artifacts/拾光恢復.app/Contents/Resources Assets/Open
 /usr/bin/python3 Tests/embedded_checks.py
 build/PhotoCatalogChecks
 /usr/bin/swift Tests/MakeFixtures.swift build/fixtures
+/usr/bin/swiftc -O -swift-version 5 -parse-as-library Sources/Core.swift Sources/PhotoDecoder.swift Sources/AsyncWorkLimiter.swift Sources/TransportPreview.swift Sources/VideoDecoder.swift Sources/LocalVision.swift Tests/VisionChecks.swift -o build/VisionChecks
+/usr/bin/python3 Tests/vision_checks.py
 build/VideoCatalogChecks build/fixtures
 build/MediaChecks build/fixtures
+/usr/bin/python3 Tests/legacy_video_checks.py
 /usr/bin/python3 Tests/integration.py
 /usr/bin/codesign --verify --deep --strict artifacts/拾光恢復.app

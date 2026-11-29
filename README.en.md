@@ -8,7 +8,11 @@ Apple Silicon, macOS 14+. Existing-file comparison needs `/usr/bin/python3` from
 
 The progress bar shows MB/s over roughly the last five seconds. Built-in viewers enlarge photos and play decodable videos; Sony SR2/ARW decoding and date extraction are supported. Format support does not make damaged fragments complete or restore missing data.
 
-M2TS/MTS/TS playback first uses macOS. If video decoding or timeline progression fails, an optional local Homebrew FFmpeg can create thumbnails and a compatibility preview of up to about 20 seconds. FFmpeg is not bundled. Previews leave recovered files unchanged and do not restore missing content.
+MOV and other videos play inside the app, with controls below the picture. Optional local Homebrew FFmpeg provides compatibility decoding when needed. AVI, FLV, MKV, DV and RM were recovered and decoded from a synthetic disk. Larger or difficult videos may show only the first roughly 20 seconds. FFmpeg is not bundled; previews leave originals unchanged and do not restore missing content.
+
+Open multiple independent XP media windows, including the same file more than once, tile them, or bring off-screen windows back. Additional file browsers keep their own filters. Settings control preview size and autoplay on opening (off by default).
+
+Optional visual labels use Ollama on this Mac. Open the preview's Ollama panel and press Analyze to send a photo thumbnail or up to three video frames to a local vision model. Supply Ollama and the model separately. Labels are stored locally per job and are searchable; results may be inaccurate.
 
 Classification, date sorting and search run in the background. Search input is debounced; thumbnails use bounded concurrency and caching.
 

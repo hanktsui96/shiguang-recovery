@@ -2,7 +2,7 @@ import SwiftUI
 import AppKit
 import QuickLookThumbnailing
 import Combine
-import AVKit
+import AVFoundation
 
 let xpBlue = Color(red: 0.04, green: 0.25, blue: 0.77)
 let xpInk = Color(red: 0.10, green: 0.14, blue: 0.20)
@@ -17,7 +17,8 @@ struct ShiguangRecoveryApp: App {
     init() {
         let args = CommandLine.arguments
         let folder = args.firstIndex(of: "--browse-results").flatMap { args.indices.contains($0 + 1) ? URL(fileURLWithPath: args[$0 + 1], isDirectory: true) : nil }
-        _workspace = StateObject(wrappedValue: RecoveryWorkspace(model: AppModel(initialResultsFolder: folder)))
+        let file = args.firstIndex(of: "--preview-file").flatMap { args.indices.contains($0 + 1) ? URL(fileURLWithPath: args[$0 + 1]) : nil }
+        _workspace = StateObject(wrappedValue: RecoveryWorkspace(model: AppModel(initialResultsFolder: folder, initialMedia: file)))
     }
     var body: some Scene {
         WindowGroup {
@@ -26,6 +27,31 @@ struct ShiguangRecoveryApp: App {
         .defaultSize(width: 1180, height: 810)
         .windowStyle(.hiddenTitleBar)
         .commands { RecoveryCommands(model: workspace.current) }
+        Settings { PlaybackSettings(model: workspace.current) }
+            .windowResizability(.contentSize)
+    }
+}
+
+private enum PlaybackPreference {
+    static let autoplay = "autoplayVideosOnOpen"
+}
+
+private struct PlaybackSettings: View {
+    @ObservedObject var model: AppModel
+    @AppStorage(PlaybackPreference.autoplay) private var autoplay = false
+    @AppStorage(PreviewWindowSize.preferenceKey) private var windowSize: PreviewWindowSize = .large
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            Toggle(isOn: $autoplay) {
+                Label(model.t("autoplay_on_open"), systemImage: "play.rectangle")
+            }.toggleStyle(.checkbox).accessibilityIdentifier("video-autoplay-setting")
+            Picker(model.t("preview_window_size"), selection: $windowSize) {
+                ForEach(PreviewWindowSize.allCases, id: \.self) { size in Text(model.t(size.label)).tag(size) }
+            }.pickerStyle(.menu).fixedSize().accessibilityIdentifier("browser-size-setting")
+        }
+        .font(.custom(model.language.fontName, size: 14)).foregroundStyle(xpInk).tint(xpBlue)
+        .padding(24).frame(minWidth: 320, alignment: .leading).background(xpCream)
+        .environment(\.layoutDirection, model.language.isRTL ? .rightToLeft : .leftToRight)
     }
 }
 
@@ -51,6 +77,8 @@ private struct RecoveryCommands: SwiftUI.Commands {
     var body: some SwiftUI.Commands {
         CommandGroup(replacing: .newItem) {
             Button(model.t("new_scan"), action: model.newScan).keyboardShortcut("n").disabled(model.showingOpening)
+            Button(model.t("new_gallery_window")) { GalleryWindow.open(model) }
+                .keyboardShortcut("n", modifiers: [.command, .shift]).disabled(model.job == nil)
             Button(model.t("open_job"), action: model.openExistingJob).keyboardShortcut("o").disabled(model.showingOpening)
         }
         CommandGroup(after: .help) {
@@ -59,6 +87,11 @@ private struct RecoveryCommands: SwiftUI.Commands {
                 if let url = Bundle.main.url(forResource: "使用說明", withExtension: "txt") { NSWorkspace.shared.open(url) }
             }
             Button(model.t("permissions")) { openPermissions() }
+        }
+        CommandGroup(after: .windowArrangement) {
+            Button(model.t("recenter_preview")) { MediaPreviewPresenter.recenter(model) }
+                .keyboardShortcut("0", modifiers: [.command, .option])
+            Button(model.t("tile_previews")) { MediaPreviewPresenter.tile() }
         }
     }
 }
@@ -140,7 +173,7 @@ private struct RootView: View {
         .overlay(Rectangle().stroke(xpBlue, lineWidth: 2))
         .environment(\.layoutDirection, model.language.isRTL ? .rightToLeft : .leftToRight)
         .onReceive(timer) { _ in workspace.poll() }
-        .modifier(MediaBrowserSheet())
+        .modifier(MediaBrowserPresentation())
         .alert(model.t(RawDiskAccessDenied.matches(model.error ?? "") ? "permissions" : "title"), isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {
             if RawDiskAccessDenied.matches(model.error ?? "") {
                 Button(model.t("permissions"), action: openPermissions)
@@ -154,10 +187,11 @@ private struct RootView: View {
 
 private struct TitleBar: View {
     @EnvironmentObject var model: AppModel
+    var title: String? = nil
     var body: some View {
         HStack(spacing: 8) {
             DriveLogo().frame(width: 26, height: 26)
-            Text(model.decorative("title")).font(.custom(model.language.fontName, size: 17).weight(.bold)).shadow(color: .black.opacity(0.5), radius: 0, x: 1, y: 1)
+            Text(title ?? model.decorative("title")).font(.custom(model.language.fontName, size: 17).weight(.bold)).shadow(color: .black.opacity(0.5), radius: 0, x: 1, y: 1)
             if model.demoMode { Text("DEMO").font(.system(size: 11, weight: .bold, design: .monospaced)).padding(.horizontal, 6).padding(.vertical, 3).background(.white.opacity(0.2)) }
             Spacer()
             chrome("minus", title: model.t("minimize")) { NSApp.keyWindow?.miniaturize(nil) }
@@ -189,6 +223,7 @@ private struct MenuBar: View {
         HStack(spacing: 18) {
             Menu(model.t("file_menu")) {
                 Button(model.t("new_scan"), action: model.newScan)
+                Button(model.t("new_gallery_window")) { GalleryWindow.open(model) }.disabled(model.job == nil)
                 Button(model.t("open_job"), action: model.openExistingJob)
                 Button(model.t("image"), action: model.chooseImage)
                 Divider()
@@ -197,9 +232,13 @@ private struct MenuBar: View {
             Menu(model.t("view_menu")) {
                 ForEach(AppSection.allCases) { section in Button(model.t(section.key)) { model.section = section } }
                 Divider()
+                Button(model.t("recenter_preview")) { MediaPreviewPresenter.recenter(model) }.disabled(model.previewItem == nil)
+                Button(model.t("tile_previews")) { MediaPreviewPresenter.tile() }
                 Toggle(model.t("thumbnails"), isOn: $model.hideThumbnails)
             }
             Menu(model.t("tools_menu")) {
+                SettingsLink { Label(model.t("settings"), systemImage: "gearshape") }
+                Divider()
                 Button(model.t("compare"), action: model.startComparison).disabled(model.busy || model.job?.source.isDevice != true || model.demoMode)
                 Button(model.t("stop_compare"), action: model.stopComparison).disabled(!model.comparisonRunning)
                 Button(model.t("readonly_mount"), action: model.mountSourceReadOnly).disabled(model.busy || model.job?.source.isDevice != true || model.demoMode)
@@ -240,6 +279,8 @@ private struct Toolbar: View {
             ToolButton(icon: "arrow.clockwise", title: model.t("refresh")) { model.refreshDisks(); model.refreshIndex(force: true); model.pollComparison() }.disabled(model.refreshing || model.demoMode)
             Spacer()
             Image(systemName: "lock.shield.fill").foregroundStyle(xpGreen).help(model.t("tip_source")).accessibilityLabel(model.t("read_only"))
+            SettingsLink { Image(systemName: "gearshape").frame(width: 22, height: 22) }
+                .buttonStyle(.plain).help(model.t("settings")).accessibilityLabel(model.t("settings"))
             LanguageMenu()
         }.padding(.horizontal, 10).padding(.vertical, 9)
         .background(LinearGradient(colors: [.white, xpCream], startPoint: .top, endPoint: .bottom))
@@ -646,7 +687,7 @@ private final class ThumbnailCache: @unchecked Sendable {
             return NSImage(cgImage: decoded, size: .zero)
         }
         guard !Task.isCancelled else { return nil }
-        let triedVideo = item.kind == .video && (VideoDecoder.isTransport(item) || ["mpg", "mpeg", "m2v"].contains(item.url.pathExtension.lowercased()))
+        let triedVideo = item.kind == .video && !["mov", "mp4", "m4v"].contains(item.url.pathExtension.lowercased())
         if triedVideo,
            let decoded = await VideoDecoder.thumbnail(for: item, maxPixelSize: 340) {
             return NSImage(cgImage: decoded, size: .zero)
@@ -705,9 +746,9 @@ private struct MediaTile: View {
                     if let thumbnail = preview.thumbnail {
                         GeometryReader { geometry in Image(nsImage: thumbnail).resizable().scaledToFit().frame(width: geometry.size.width, height: geometry.size.height) }
                     } else {
-                        Image(systemName: item.kind == .video ? "film" : "photo").font(.system(size: 35, weight: .light)).foregroundStyle(xpEdge)
+                        Image(systemName: item.isVideoFile ? "film" : "photo").font(.system(size: 35, weight: .light)).foregroundStyle(xpEdge)
                     }
-                    if item.kind == .video { Image(systemName: "play.fill").font(.system(size: 11)).foregroundStyle(.white).padding(8).background(.black.opacity(0.65)).padding(5) }
+                    if item.isVideoFile { Image(systemName: "play.fill").font(.system(size: 11)).foregroundStyle(.white).padding(8).background(.black.opacity(0.65)).padding(5) }
                     if item.isBroken { Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(xpGold).padding(5).background(.white.opacity(0.9)).padding(5) }
                 }.aspectRatio(4/3, contentMode: .fit).clipped().padding(4).background(.white).overlay(Rectangle().stroke(xpEdge.opacity(0.55))).shadow(color: .black.opacity(0.12), radius: 0, x: 2, y: 2)
             }.buttonStyle(.plain)
@@ -733,10 +774,10 @@ private struct MediaTile: View {
         .onDisappear { preview.clear() }
         .contextMenu {
             Button(model.t("files")) { model.openMedia(item) }
+            Button(model.t("open_new_window")) { model.openMedia(item, newWindow: true) }
             Button { MediaTransfer.copyFile(item) } label: { Label(model.t("copy_file"), systemImage: "doc.on.doc") }
-            if item.kind == .photo || item.kind == .video {
-                Button(model.t(model.favorites.contains(item.id) ? "favorite_remove" : "favorite_add")) { model.toggleFavorite(item) }
-            }
+            Button(model.t(model.favorites.contains(item.id) ? "favorite_remove" : "favorite_add")) { model.toggleFavorite(item) }
+            Button(model.t("open_external")) { NSWorkspace.shared.open(item.url) }
             Button(model.t("reveal")) { NSWorkspace.shared.activateFileViewerSelecting([item.url]) }
             if let original = model.match(for: item)?.original, status == "existing", !original.isEmpty {
                 Button(model.t("original_reveal")) { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: original)]) }
@@ -747,6 +788,7 @@ private struct MediaTile: View {
 
 @MainActor private final class PreviewSession: ObservableObject {
     @Published var showsInfo = false
+    @Published var showsVision = false
     @Published var inspection: (item: RecoveredMedia, details: MediaDetails)?
     @Published var image: NSImage?
     @Published var player: AVPlayer?
@@ -758,31 +800,41 @@ private struct MediaTile: View {
     private var observation: NSKeyValueObservation?
     private var playbackFailure: AnyCancellable?
     private var generation = UUID()
+    private var playWhenReady = false
 
     func load(_ media: RecoveredMedia) async {
         stop()
         let token = generation
         loading = true; failureKey = nil
-        if media.kind == .video {
+        if media.isVideoFile {
+            playWhenReady = UserDefaults.standard.bool(forKey: PlaybackPreference.autoplay)
             await loadVideo(media, token: token)
-        } else {
+        } else if media.kind == .photo {
             let decoded = await PhotoRenderer.shared.thumbnail(for: media, maxPixelSize: 2400)
             guard generation == token, !Task.isCancelled else { return }
             image = decoded.map { NSImage(cgImage: $0, size: .zero) }
             failureKey = image == nil ? "preview_unavailable" : nil; loading = false
+        } else {
+            failureKey = "preview_unavailable"; loading = false
         }
     }
     private func loadVideo(_ media: RecoveredMedia, token: UUID, compatibilityOnly: Bool = false) async {
         do {
             let video = try await VideoDecoder.prepare(for: media, compatibilityOnly: compatibilityOnly)
             guard generation == token, !Task.isCancelled else { return }
-            prepared = video; isExcerpt = video.excerpt != nil
+            prepared = video; isExcerpt = video.proxy?.isExcerpt == true
             let item = AVPlayerItem(asset: video.asset)
             player = AVPlayer(playerItem: item)
             observation = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
                 Task { @MainActor [weak self] in
                     guard let self, self.generation == token, self.player?.currentItem === item else { return }
-                    if item.status == .readyToPlay { self.loading = false }
+                    if item.status == .readyToPlay {
+                        self.loading = false
+                        if self.playWhenReady {
+                            self.playWhenReady = false
+                            self.player?.play()
+                        }
+                    }
                     else if item.status == .failed { self.playbackFailed(item, media: media, token: token) }
                 }
             }
@@ -800,7 +852,8 @@ private struct MediaTile: View {
     }
     private func playbackFailed(_ item: AVPlayerItem, media: RecoveredMedia, token: UUID) {
         guard generation == token, player?.currentItem === item else { return }
-        let canRetry = VideoDecoder.isTransport(media) && !isExcerpt
+        let canRetry = prepared?.proxy == nil
+        if player?.timeControlStatus != .paused { playWhenReady = true }
         clearPlayer()
         if canRetry {
             loading = true
@@ -816,62 +869,95 @@ private struct MediaTile: View {
     }
     func stop() {
         generation = UUID()
+        playWhenReady = false
         retry?.cancel(); retry = nil
         clearPlayer(); image = nil
     }
 }
 
-// Use AppKit directly: some macOS/SDK combinations cannot instantiate the
-// generic _AVKit_SwiftUI.VideoPlayer metadata at runtime.
-private struct NativeVideoPlayer: NSViewRepresentable {
-    let player: AVPlayer
-    func makeNSView(context: Context) -> AVPlayerView {
-        let view = AVPlayerView()
-        view.controlsStyle = .floating
-        view.player = player
-        return view
+@MainActor private final class GalleryWindow: NSWindowController, NSWindowDelegate {
+    private static var openWindows: [ObjectIdentifier: GalleryWindow] = [:]
+    static func open(_ source: AppModel) {
+        guard let model = source.makeGallery(), let job = model.job else { return }
+        let screen = (NSApp.keyWindow?.screen ?? NSScreen.main)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1100, height: 740)
+        let size = NSSize(width: min(960, screen.width), height: min(680, screen.height))
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+        let controller = GalleryWindow(window: window)
+        openWindows[ObjectIdentifier(window)] = controller
+        window.isReleasedWhenClosed = false; window.tabbingMode = .disallowed
+        window.title = model.t("files") + " · " + job.source.name
+        window.titleVisibility = .hidden; window.titlebarAppearsTransparent = true; window.isMovableByWindowBackground = true
+        for button in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] { window.standardWindowButton(button)?.isHidden = true }
+        let content = VStack(spacing: 0) { TitleBar(title: window.title); ResultsView() }
+            .modifier(MediaBrowserPresentation()).environmentObject(model)
+            .foregroundStyle(xpInk).tint(xpBlue).background(xpCream).preferredColorScheme(.light)
+            .ignoresSafeArea(.container, edges: .top)
+        let host = NSHostingController(rootView: content)
+        host.sizingOptions = []
+        window.contentViewController = host; window.contentMinSize = NSSize(width: 540, height: 300)
+        let offset = CGFloat((openWindows.count - 1) % 5) * 24
+        window.setFrame(NSRect(x: min(screen.maxX-size.width, screen.midX-size.width/2+offset),
+                               y: max(screen.minY, screen.midY-size.height/2-offset),
+                               width:size.width, height:size.height), display:false)
+        window.delegate = controller
+        NSApp.addWindowsItem(window, title: window.title, filename: false)
+        window.makeKeyAndOrderFront(nil)
     }
-    func updateNSView(_ view: AVPlayerView, context: Context) {
-        if view.player !== player { view.player = player }
+    func windowWillClose(_ notification: Notification) {
+        guard let window else { return }
+        NSApp.removeWindowsItem(window)
+        window.contentViewController = nil
+        Self.openWindows.removeValue(forKey: ObjectIdentifier(window))
     }
-    static func dismantleNSView(_ view: AVPlayerView, coordinator: ()) { view.player = nil }
 }
 
-private struct MediaBrowserSheet: ViewModifier {
+private struct MediaBrowserPresentation: ViewModifier {
     @EnvironmentObject var model: AppModel
     func body(content: Content) -> some View {
         content
-            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in model.refreshFavorites() }
-            .sheet(isPresented: Binding(get: { model.browser != nil }, set: { if !$0 { model.closePreview() } })) {
-                MediaBrowserContent().environmentObject(model).foregroundStyle(xpInk).preferredColorScheme(.light)
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                model.refreshFavorites()
+                model.refreshVisionLabels()
             }
+            .background(MediaPreviewPresenter(model: model).frame(width: 0, height: 0))
     }
 }
 
-private struct MediaBrowserContent: View {
-    @EnvironmentObject var model: AppModel
+struct MediaBrowserContent: View {
+    @ObservedObject var document: MediaDocument
+    let zoom: () -> Void
     var body: some View {
-        if let item = model.previewItem { MediaPreview(item: item) }
+        if document.isOpen { MediaPreview(document: document, item: document.cursor.current, zoom: zoom) }
     }
 }
 
 private struct MediaPreview: View {
+    @ObservedObject var document: MediaDocument
     @EnvironmentObject var model: AppModel
     let item: RecoveredMedia
     @StateObject private var session = PreviewSession()
+    let zoom: () -> Void
+    private func edge(_ direction: ResizeEdges) -> PreviewResizeHandle {
+        PreviewResizeHandle(edge: direction, label: model.t("resize_window"))
+    }
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
                 HStack(spacing: 8) {
-                    Image(systemName: item.kind == .video ? "film" : "photo")
+                    Image(systemName: item.isVideoFile ? "film" : "photo")
                     Text(item.name).lineLimit(1).truncationMode(.middle).accessibilityIdentifier("browser-filename")
                 }
                 .overlay {
-                    MediaFileHandle(file: { model.previewItem }, toolTip: model.t("drag_to_copy"), previewShortcut: true)
+                    MediaFileHandle(file: { document.isOpen ? document.cursor.current : nil }, toolTip: model.t("drag_to_copy"), previewShortcut: true)
                         .accessibilityHidden(true)
                 }
-                Spacer()
-                Button { if let current = model.previewItem { MediaTransfer.copyFile(current) } } label: {
+                Spacer().frame(minWidth: 10, minHeight: 24).overlay { PreviewTitleDrag() }
+                Button { session.showsVision.toggle() } label: {
+                    Image(systemName: model.tags(for: item).isEmpty ? "tag" : "tag.fill").frame(width: 24, height: 22)
+                }.help(model.t("local_vision")).accessibilityLabel(model.t("local_vision")).accessibilityIdentifier("browser-vision")
+                    .popover(isPresented: $session.showsVision) { VisionPanel(item: item, document: document).id(item).environmentObject(model) }
+                Button { MediaTransfer.copyFile(document.cursor.current) } label: {
                     Image(systemName: "doc.on.doc").frame(width: 24, height: 22)
                 }.help(model.t("copy_file") + " (⌘C)").accessibilityLabel(model.t("copy_file")).accessibilityIdentifier("browser-copy")
                 let favorite = model.favorites.contains(item.id)
@@ -883,20 +969,21 @@ private struct MediaPreview: View {
                 Button { session.showsInfo.toggle() } label: {
                     Image(systemName: session.showsInfo ? "info.circle.fill" : "info.circle").frame(width: 24, height: 22)
                 }.help(model.t("file_info")).accessibilityLabel(model.t("file_info")).accessibilityIdentifier("browser-info")
-                Button { NSWorkspace.shared.open(item.url) } label: { Image(systemName: "arrow.up.forward.app") }
-                    .help(model.t("open_external")).accessibilityLabel(model.t("open_external"))
                 Button { NSWorkspace.shared.activateFileViewerSelecting([item.url]) } label: { Image(systemName: "folder") }
                     .help(model.t("reveal")).accessibilityLabel(model.t("reveal"))
-                Button { model.closePreview() } label: { Image(systemName: "xmark") }
+                Button(action: zoom) { Image(systemName: "arrow.up.left.and.arrow.down.right") }
+                    .help(model.t("maximize")).accessibilityLabel(model.t("maximize")).accessibilityIdentifier("browser-zoom")
+                Button { model.closePreview(document) } label: { Image(systemName: "xmark") }
                     .keyboardShortcut(.cancelAction).help(model.t("close")).accessibilityLabel(model.t("close"))
                     .accessibilityIdentifier("browser-close")
             }.buttonStyle(.plain).font(.system(size: 14)).foregroundStyle(.white)
                 .padding(14).background(LinearGradient(colors: [xpBlue, Color(red: 0.19, green: 0.46, blue: 0.90)], startPoint: .top, endPoint: .bottom))
-            HStack(spacing: 0) {
+            GeometryReader { viewport in
+              HStack(spacing: 0) {
                 ZStack {
                     Color.black
                     if session.failureKey == nil {
-                        if let player = session.player { NativeVideoPlayer(player: player) }
+                        if let player = session.player { VideoSurface(player: player) }
                         if let image = session.image { Image(nsImage: image).resizable().scaledToFit().padding(8) }
                     }
                     if session.loading { ProgressView().controlSize(.large).tint(.white) }
@@ -907,25 +994,29 @@ private struct MediaPreview: View {
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
                     .overlay {
                         if item.kind == .photo {
-                            MediaFileHandle(file: { model.previewItem }, toolTip: model.t("drag_to_copy")).accessibilityHidden(true)
+                            MediaFileHandle(file: { document.isOpen ? document.cursor.current : nil }, toolTip: model.t("drag_to_copy")).accessibilityHidden(true)
                         }
                     }
                 if session.showsInfo {
                     Divider()
-                    MediaInspector(item: item, session: session).frame(width: 226)
+                    MediaInspector(item: item, session: session).frame(width: min(226, viewport.size.width * 0.4))
                 }
+              }
+            }
+            if let player = session.player {
+                VideoPlaybackBar(player: player, language: model.language).id(ObjectIdentifier(player))
+                Divider()
             }
             HStack(spacing: 12) {
-                Button { model.movePreview(by: -1) } label: { Image(systemName: "chevron.left").frame(width: 14) }
-                    .keyboardShortcut(.leftArrow, modifiers: []).disabled(model.browser?.hasPrevious != true)
-                    .opacity(model.browser?.hasPrevious == true ? 1 : 0.4)
+                Button { model.movePreview(by: -1, in: document) } label: { Image(systemName: "chevron.left").frame(width: 14) }
+                    .keyboardShortcut(.leftArrow, modifiers: []).disabled(!document.cursor.hasPrevious)
+                    .opacity(document.cursor.hasPrevious ? 1 : 0.4)
                     .help(model.t("previous_media")).accessibilityLabel(model.t("previous_media")).accessibilityIdentifier("browser-previous")
-                if let cursor = model.browser {
-                    Text("\(cursor.position + 1) / \(cursor.offsets.count)").monospacedDigit().accessibilityIdentifier("browser-position")
-                }
-                Button { model.movePreview(by: 1) } label: { Image(systemName: "chevron.right").frame(width: 14) }
-                    .keyboardShortcut(.rightArrow, modifiers: []).disabled(model.browser?.hasNext != true)
-                    .opacity(model.browser?.hasNext == true ? 1 : 0.4)
+                let cursor = document.cursor
+                Text("\(cursor.position + 1) / \(cursor.offsets.count)").monospacedDigit().accessibilityIdentifier("browser-position")
+                Button { model.movePreview(by: 1, in: document) } label: { Image(systemName: "chevron.right").frame(width: 14) }
+                    .keyboardShortcut(.rightArrow, modifiers: []).disabled(!document.cursor.hasNext)
+                    .opacity(document.cursor.hasNext ? 1 : 0.4)
                     .help(model.t("next_media")).accessibilityLabel(model.t("next_media")).accessibilityIdentifier("browser-next")
                 Spacer()
                 Text(item.url.pathExtension.uppercased())
@@ -934,8 +1025,14 @@ private struct MediaPreview: View {
                         .help(model.t("preview_excerpt") + " (≤ \(TransportPreview.clipSeconds) s)")
                 }
                 Text(formattedBytes(item.size))
+                PreviewResizeHandle(edge: .corner, label: model.t("resize_window")).frame(width: 16, height: 16)
             }.font(.system(size: 11, design: .monospaced)).buttonStyle(XPButtonStyle()).padding(10).background(xpCream)
-        }.frame(width: 860, height: 620).overlay(Rectangle().stroke(xpBlue, lineWidth: 2))
+        }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            .overlay(Rectangle().stroke(xpBlue, lineWidth: 2).allowsHitTesting(false))
+            .overlay(alignment: .leading) { edge(.left).frame(width: 5).frame(maxHeight: .infinity) }
+            .overlay(alignment: .trailing) { edge(.right).frame(width: 5).frame(maxHeight: .infinity) }
+            .overlay(alignment: .top) { edge(.top).frame(height: 5).frame(maxWidth: .infinity) }
+            .overlay(alignment: .bottom) { edge(.bottom).frame(height: 5).frame(maxWidth: .infinity) }
             .task(id: item) { await session.load(item) }
             .onDisappear { session.stop() }
     }

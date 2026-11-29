@@ -295,7 +295,7 @@ struct RecoveryConfig: Codable {
         var types = [String]()
         if photos { types += ["jpg", "png", "gif", "tif", "bmp", "crw", "raf", "orf", "rw2", "mrw", "x3f"] }
         if photos || videos { types += ["mov"] }
-        if videos { types += ["riff", "mpg", "mkv", "flv", "m2ts", "asf"] }
+        if videos { types += ["riff", "mpg", "mkv", "flv", "m2ts", "ts", "asf", "dv", "rm"] }
         let options = keepBroken ? "keep_corrupted_file" : "keep_corrupted_file_no"
         let blockSize = max(512, source.disk?.blockSize ?? 512)
         return "partition_none,blocksize,\(blockSize),options,\(options),fileopt,everything,disable," + types.map { "\($0),enable" }.joined(separator: ",") + ",wholespace,search"
@@ -612,6 +612,7 @@ struct RecoveredMedia: Identifiable, Hashable {
     var isBroken: Bool
     var id: String { url.path }
     var name: String { url.lastPathComponent }
+    var isVideoFile: Bool { kind == .video || (kind == .fragment && MediaIndex.videoExtensions.contains(url.pathExtension.lowercased())) }
 
     func matchesFile(_ info: stat) -> Bool {
         let timestamp = Double(info.st_mtimespec.tv_sec) + Double(info.st_mtimespec.tv_nsec) / 1_000_000_000
@@ -632,28 +633,58 @@ struct MediaIndex: Equatable {
     var videos: Int { items.filter { $0.kind == .video }.count }
 
     static let photoExtensions: Set<String> = ["jpg", "jpeg", "png", "heic", "heif", "gif", "tif", "tiff", "bmp", "webp", "jp2", "cr2", "cr3", "crw", "nef", "arw", "dng", "orf", "rw2", "raf", "mrw", "x3f", "pef", "sr2"]
-    static let videoExtensions: Set<String> = ["mov", "mp4", "m4v", "avi", "mkv", "mpg", "mpeg", "m2ts", "mts", "ts", "3gp", "3g2", "flv", "wmv", "asf", "webm"]
+    static let videoDemuxers: [String: String] = {
+        let families = [
+            ("avi", "avi divx"), ("flv", "flv"), ("asf", "asf wmv"), ("dv", "dv dif"),
+            ("rm", "rm rmvb"), ("matroska,webm", "mkv webm"),
+            ("mov,mp4,m4a,3gp,3g2,mj2", "mov qt mp4 m4v 3gp 3gpp 3g2 3gpp2 f4v"),
+            ("mpeg,mpegvideo,m4v", "mpg mpeg mpe m1v m2v m2p vob dat mod"),
+            ("mpegts", "m2ts mts mt2s ts m2t tod")
+        ]
+        var result: [String: String] = [:]
+        for (demuxers, extensions) in families {
+            for ext in extensions.split(separator: " ") { result[String(ext)] = demuxers }
+        }
+        return result
+    }()
+    static let videoExtensions = Set(videoDemuxers.keys)
+
+    // DAT is also used for ordinary application data. Check the VCD wrapper or MPEG pack.
+    static func isVCD(_ url: URL) -> Bool {
+        let fd = open(url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var header = [UInt8](repeating: 0, count: 24), info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, Darwin.read(fd, &header, 24) == 24 else { return false }
+        return (header[0..<4].elementsEqual("RIFF".utf8) && header[8..<12].elementsEqual("CDXA".utf8)) ||
+            (header[0..<4].elementsEqual([0,0,1,0xba]) && (header[4] >> 4 == 2 || header[4] >> 6 == 1))
+    }
+
+    private static let mediaKeys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey]
+
+    static func recoveredFile(at url: URL) -> RecoveredMedia? {
+        guard let values = try? url.resourceValues(forKeys: mediaKeys), values.isRegularFile == true,
+              values.isSymbolicLink != true, let size = values.fileSize, size > 0 else { return nil }
+        let ext = url.pathExtension.lowercased(), name = url.lastPathComponent
+        let kind: MediaKind
+        if name.contains("_mdat") || name.contains("_ftyp") { kind = .fragment }
+        else if photoExtensions.contains(ext) { kind = .photo }
+        else if videoExtensions.contains(ext), ext != "dat" || isVCD(url) { kind = .video }
+        else { return nil }
+        return RecoveredMedia(url: url, size: Int64(size), modified: values.contentModificationDate ?? .distantPast,
+                              kind: kind, isThumbnail: name.hasPrefix("t"), isBroken: name.hasPrefix("b") || kind == .fragment)
+    }
 
     static func read(_ job: URL) -> MediaIndex {
         let fm = FileManager.default
-        let keys: [URLResourceKey] = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey]
+        let keys = Array(mediaKeys)
         var items: [RecoveredMedia] = []
         let children = (try? fm.contentsOfDirectory(at: job, includingPropertiesForKeys: nil)) ?? []
         for dir in children where dir.lastPathComponent.hasPrefix("recup_dir.") {
             guard let dv = try? dir.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]), dv.isDirectory == true, dv.isSymbolicLink != true,
                   let enumerator = fm.enumerator(at: dir, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles, .skipsPackageDescendants]) else { continue }
             while let url = enumerator.nextObject() as? URL {
-                guard let v = try? url.resourceValues(forKeys: Set(keys)), v.isRegularFile == true, v.isSymbolicLink != true else { continue }
-                let ext = url.pathExtension.lowercased()
-                let fragment = url.lastPathComponent.contains("_mdat") || url.lastPathComponent.contains("_ftyp")
-                let kind: MediaKind
-                if fragment { kind = .fragment }
-                else if photoExtensions.contains(ext) { kind = .photo }
-                else if videoExtensions.contains(ext) { kind = .video }
-                else { continue }
-                guard let size = v.fileSize, size > 0 else { continue }
-                items.append(RecoveredMedia(url: url, size: Int64(size), modified: v.contentModificationDate ?? .distantPast,
-                                            kind: kind, isThumbnail: url.lastPathComponent.hasPrefix("t"), isBroken: url.lastPathComponent.hasPrefix("b") || fragment))
+                if let item = recoveredFile(at: url) { items.append(item) }
             }
         }
         items.sort { a, b in a.modified != b.modified ? a.modified > b.modified : a.name.localizedStandardCompare(b.name) == .orderedAscending }

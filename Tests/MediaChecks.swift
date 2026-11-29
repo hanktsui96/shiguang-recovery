@@ -140,15 +140,54 @@ import UniformTypeIdentifiers
 
     static func checkedExcerpt(_ media: RecoveredMedia) async throws -> URL {
         let video = try await VideoDecoder.prepare(for: media, compatibilityOnly: true)
-        guard let excerpt = video.excerpt else { throw RecoveryError("Expected a preview clip") }
+        guard let excerpt = video.proxy, excerpt.isExcerpt else { throw RecoveryError("Expected a preview clip") }
         let duration = try await video.asset.load(.duration).seconds
         let audio = try await video.asset.loadTracks(withMediaType: .audio)
         precondition((19...20.2).contains(duration) && !audio.isEmpty)
         try await checkTracks(video.asset)
         return excerpt.url.deletingLastPathComponent()
     }
+
+    static func checkLegacy(_ folder: URL) async throws {
+        struct Sample: Decodable { let filename: String; let seconds: Double; let audio: Bool }
+        let samples = try JSONDecoder().decode([Sample].self, from: Data(contentsOf: folder.appendingPathComponent("samples.json")))
+        let index = MediaIndex.read(folder)
+        precondition(Set(index.items.map(\.name)) == Set(samples.map(\.filename)))
+        for sample in samples {
+            guard let item = index.items.first(where: { $0.name == sample.filename && $0.kind == .video }) else {
+                throw RecoveryError("Missing video in gallery: " + sample.filename)
+            }
+            let before = try digest(item.url)
+            guard await VideoDecoder.thumbnail(for: item, maxPixelSize: 144) != nil else { throw RecoveryError("No thumbnail: " + item.name) }
+            let video = try await VideoDecoder.prepare(for: item)
+            print("Testing playback of", item.name, video.proxy == nil ? "native" : "local FFmpeg")
+            fflush(stdout)
+            defer { withExtendedLifetime(video) {} }
+            let duration = try await video.asset.load(.duration).seconds
+            guard video.proxy?.isExcerpt != true, abs(duration - sample.seconds) < 0.7 else { throw RecoveryError("Incomplete playback: " + item.name + " " + String(duration)) }
+            let audio = try await video.asset.loadTracks(withMediaType: .audio)
+            guard !sample.audio || !audio.isEmpty else { throw RecoveryError("Missing audio: " + item.name) }
+            try await checkTracks(video.asset)
+            try await checkPlayback(video)
+            let player = AVPlayer(playerItem: AVPlayerItem(asset: video.asset))
+            player.isMuted = true
+            let seek = CMTime(seconds: duration * 0.80, preferredTimescale: 600)
+            guard await player.seek(to: seek, toleranceBefore: .zero, toleranceAfter: .zero),
+                  abs(player.currentTime().seconds - seek.seconds) < 0.3 else { throw RecoveryError("Seek failed: " + item.name) }
+            let generator = AVAssetImageGenerator(asset: video.asset)
+            let frame = try await generator.image(at: seek).image
+            let after = try digest(item.url)
+            guard frame.width > 0, before == after, item.isCurrentFile else { throw RecoveryError("Changed source: " + item.name) }
+            print("PASS: indexed, decoded, played, sought and preserved", item.name, "\(duration)s", video.proxy == nil ? "native" : "local FFmpeg")
+        }
+    }
+
     static func main() async throws {
         let args = CommandLine.arguments
+        if args.count == 3 && args[1] == "--legacy-video" {
+            try await checkLegacy(URL(fileURLWithPath: args[2], isDirectory: true))
+            return
+        }
         if args.count == 4 && args[1] == "--private-inputs" {
             let rawPaths = try JSONDecoder().decode([String].self, from: Data(contentsOf: URL(fileURLWithPath: args[2])))
             let videoPaths = try JSONDecoder().decode([String].self, from: Data(contentsOf: URL(fileURLWithPath: args[3])))

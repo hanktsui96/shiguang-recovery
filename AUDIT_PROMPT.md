@@ -8,6 +8,7 @@
 
 檢查開場教學映像與 PhotoRec 的資料流、多來源工作的獨立鎖與進度、各工作來源／目的地保護，以及 Swift UI、Core、使用者身分的 Worker、DiskAccess 與 C 描述符傳輸、Python 比對腳本、PhotoRec 原始碼壓縮包與 patch、建置腳本、網站和授權。
 檢查 --browse-results 在完整主視窗開啟工作、不自動啟動或接續掃描、缺少日期只在記憶體補讀且不改寫工作索引或舊掃描狀態、收藏的本機儲存與跨視窗更新、翻頁順序，以及媒體日期／檔案時間與預覽資訊的區分。
+檢查 LocalVision／VisionPanel 的手動分析門檻、固定 loopback、代理／重新導向禁用、模型遠端標記與視覺能力、縮圖／三幀 JPEG、取消、標籤保存與跨視窗更新；不把模型輸出當指令執行。檢查獨立視窗與各自篩選的狀態、生命週期及資源釋放。
 檢查 MediaTransfer 的原檔 URL／按需影像資料、32 MiB 上限、唯讀開啟、檔案身份與符號連結拒絕、剪貼簿範圍及 copy-only 拖曳；目的地應用行為須與本程式區分。
 檢查 TransportPreview 的 FFmpeg 執行路徑、輸入身份驗證、pipe 協定限制、讀取範圍、時間／輸出上限、取消及暫存清理。
 檢查裝置專屬的 sys.openfile.readonly 權利、authopen 描述符驗證、匿名 socket、授權資料生命週期，以及退出／重連失效。
