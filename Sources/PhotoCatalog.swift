@@ -49,14 +49,14 @@ struct PhotoCatalog: Codable {
         }
         return facts
     }
-    static func build(_ items: [RecoveredMedia], job: URL, cached: PhotoCatalog) -> PhotoCatalog {
+    static func build(_ items: [RecoveredMedia], job: URL?, cached: PhotoCatalog) -> PhotoCatalog {
         var result = cached
         for item in items where item.kind == .photo && !item.isThumbnail {
             if result.facts(for: item) != nil && !(cached.version < 2 && PhotoDecoder.isSonyRAW(item.url)) { continue }
             result.files[item.id] = autoreleasepool { inspect(item) }
         }
         result.version = 2
-        if let data = try? JSONEncoder().encode(result) { try? data.write(to: job.appendingPathComponent("相片日期索引.json"), options: .atomic) }
+        if let job, let data = try? JSONEncoder().encode(result) { try? data.write(to: job.appendingPathComponent("相片日期索引.json"), options: .atomic) }
         return result
     }
 }

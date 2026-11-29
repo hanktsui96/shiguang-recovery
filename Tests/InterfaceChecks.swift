@@ -69,6 +69,17 @@ import Foundation
         precondition(indexed.count == 1)
         model.toggleFavorite(indexed[0]); other.job = diskJob
         precondition(other.favorites.contains(indexed[0].id), "A different spelling of the backing path must not lose stars")
+        try JobFiles.write(diskJob, to: diskJob.configURL)
+        let reopened = AppModel(openingDefaults: defaults, emptyWorkspace: true)
+        try reopened.openExistingJob(at: diskJob.jobURL)
+        precondition(reopened.section == .results && reopened.job?.id == diskJob.id && reopened.previewItem == nil)
+        reopened.index = MediaIndex(items: indexed, bytes: indexed[0].size)
+        await reopened.waitForResults()
+        reopened.openMedia(indexed[0])
+        precondition(reopened.previewItem == indexed[0])
+        reopened.closePreview()
+        precondition(reopened.previewItem == nil && reopened.section == .results && reopened.favorites.contains(indexed[0].id))
+        print("PASS: opening a recovery folder selects Files; opening a media item presents the browser and closing returns to the same job")
         print("PASS: automatic pagination boundaries, filtered photo/video navigation during live refresh, skip fragments, return to grid position, favorite persistence and cross-window changes")
     }
     @MainActor static func main() async throws {

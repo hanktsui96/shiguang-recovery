@@ -53,7 +53,7 @@ struct VideoCatalog: Codable {
         // creation/modification time as a recording date.
         return facts
     }
-    static func build(_ items: [RecoveredMedia], job: URL, cached: VideoCatalog) async -> VideoCatalog {
+    static func build(_ items: [RecoveredMedia], job: URL?, cached: VideoCatalog) async -> VideoCatalog {
         var result = cached
         let pending = items.filter { $0.kind == .video && !$0.isThumbnail && cached.facts(for: $0) == nil }
         await withTaskGroup(of: (String, VideoFacts).self) { group in
@@ -67,7 +67,7 @@ struct VideoCatalog: Codable {
                 if let item = iterator.next() { group.addTask { (item.id, await inspect(item)) } }
             }
         }
-        if !Task.isCancelled, let data = try? JSONEncoder().encode(result) {
+        if !Task.isCancelled, let job, let data = try? JSONEncoder().encode(result) {
             try? data.write(to: job.appendingPathComponent("影片日期索引.json"), options: .atomic)
         }
         return result

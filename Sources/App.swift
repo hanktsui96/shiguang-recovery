@@ -14,45 +14,18 @@ let xpGold = Color(red: 0.93, green: 0.65, blue: 0.20)
 @main
 struct ShiguangRecoveryApp: App {
     @StateObject private var workspace: RecoveryWorkspace
-    private let albumFolder: URL?
     init() {
         let args = CommandLine.arguments
         let folder = args.firstIndex(of: "--browse-results").flatMap { args.indices.contains($0 + 1) ? URL(fileURLWithPath: args[$0 + 1], isDirectory: true) : nil }
-        albumFolder = folder
-        _workspace = StateObject(wrappedValue: folder == nil ? RecoveryWorkspace() : RecoveryWorkspace(model: AppModel(emptyWorkspace: true, albumOnly: true)))
+        _workspace = StateObject(wrappedValue: RecoveryWorkspace(model: AppModel(initialResultsFolder: folder)))
     }
     var body: some Scene {
         WindowGroup {
-            if let albumFolder { AlbumWindow(model: workspace.current, folder: albumFolder) }
-            else { RecoveryWindow(model: workspace.current).environmentObject(workspace) }
+            RecoveryWindow(model: workspace.current).environmentObject(workspace)
         }
         .defaultSize(width: 1180, height: 810)
         .windowStyle(.hiddenTitleBar)
-        .commands {
-            if albumFolder == nil { RecoveryCommands(model: workspace.current) }
-            else { CommandGroup(replacing: .newItem) {} }
-        }
-    }
-}
-
-private struct AlbumWindow: View {
-    @ObservedObject var model: AppModel
-    let folder: URL
-    var body: some View {
-        ResultsView(showsProgress: false)
-            .modifier(MediaBrowserSheet()).environmentObject(model)
-            .environment(\.layoutDirection, model.language.isRTL ? .rightToLeft : .leftToRight)
-            .font(.custom(model.language.fontName, size: 14)).foregroundStyle(xpInk)
-            .preferredColorScheme(.light).tint(xpBlue)
-            .frame(minWidth: 720, minHeight: 480)
-            .navigationTitle("拾光恢復 · " + (model.job?.source.name ?? model.t("files")))
-            .task(id: folder) {
-                do { try await model.browseAlbum(at: folder) }
-                catch { if !Task.isCancelled { model.error = error.localizedDescription } }
-            }
-            .alert(model.t("open_job"), isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {
-                Button(model.t("ok")) { model.error = nil }
-            } message: { Text(model.error ?? "") }
+        .commands { RecoveryCommands(model: workspace.current) }
     }
 }
 
@@ -518,10 +491,9 @@ private struct GalleryPageBoundary: PreferenceKey {
 
 private struct ResultsView: View {
     @EnvironmentObject var model: AppModel
-    var showsProgress = true
     var body: some View {
         VStack(spacing: 0) {
-            if showsProgress && model.job != nil { ProgressStrip() }
+            if model.job != nil { ProgressStrip() }
             HStack(spacing: 8) {
                 ForEach([MediaKind.all, .photo, .video, .fragment], id: \.self) { kind in
                     Button { model.mediaFilter = kind } label: {

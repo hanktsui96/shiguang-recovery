@@ -21,7 +21,8 @@ final class AppModel: ObservableObject {
     weak var workspace: RecoveryWorkspace?
     private let preferences: UserDefaults
     private var favoritesRoot: URL?
-    let albumOnly: Bool
+    private let initialResultsFolder: URL?
+    private var browsedJobID: String?
     private(set) var workspaceLoaded = false
     @Published var section: AppSection = .scan
     @Published var disks: [RecoveryDisk] = []
@@ -249,9 +250,9 @@ final class AppModel: ObservableObject {
     var canStart: Bool { !demoMode && job == nil && !busy && !comparisonRunning && source != nil && (photos || videos) }
     var destinationLabel: String { destination.lastPathComponent }
 
-    init(openingDefaults: UserDefaults = .standard, emptyWorkspace: Bool = false, albumOnly: Bool = false) {
+    init(openingDefaults: UserDefaults = .standard, emptyWorkspace: Bool = false, initialResultsFolder: URL? = nil) {
         self.preferences = openingDefaults
-        self.albumOnly = albumOnly
+        self.initialResultsFolder = initialResultsFolder
         showingOpening = !emptyWorkspace && !openingDefaults.bool(forKey: "didFinishSummerOpening")
         if emptyWorkspace { workspaceLoaded = true }
         else if !showingOpening { loadWorkspace() }
@@ -286,7 +287,21 @@ final class AppModel: ObservableObject {
             destination = URL(fileURLWithPath: saved, isDirectory: true)
         }
         loadRecentJobs()
-        if let running = recentJobs.first(where: { JobFiles.isRunning($0.jobURL) }) ?? recentJobs.first { loadJob(running) }
+        if let initialResultsFolder {
+            do {
+                let config = try validatedJob(at: initialResultsFolder)
+                // Another copy may be scanning here. Read its live state and
+                // build any missing preview metadata in memory.
+                browsedJobID = config.id
+                remember(config)
+                loadJob(config)
+                mediaFilter = .all
+            } catch {
+                self.error = error.localizedDescription
+            }
+        } else if let running = recentJobs.first(where: { JobFiles.isRunning($0.jobURL) }) ?? recentJobs.first {
+            loadJob(running)
+        }
         workspace?.restoreRunning()
         refreshDisks()
     }
@@ -461,7 +476,10 @@ final class AppModel: ObservableObject {
         }
         launchingSince = Date()
         launcher = process
-        do { try process.run() }
+        do {
+            try process.run()
+            if browsedJobID == config.id { browsedJobID = nil }
+        }
         catch {
             authorizing = false
             failLaunch(config, previous: previous, "無法啟動掃描助手：\(error.localizedDescription)")
@@ -500,9 +518,10 @@ final class AppModel: ObservableObject {
         guard !demoMode, !polling, let job else { return }
         if !background || comparisonRunning { pollComparison() }
         polling = true
+        let mayRepair = job.id != browsedJobID
         Task {
             let (loaded, running) = await Task.detached(priority: .utility) {
-                (try? JobFiles.scanState(job, repairLegacy: true), JobFiles.isRunning(job.jobURL))
+                (try? JobFiles.scanState(job, repairLegacy: mayRepair), JobFiles.isRunning(job.jobURL))
             }.value
             defer { polling = false }
             guard self.job?.id == job.id, var fresh = loaded else { return }
@@ -572,7 +591,7 @@ final class AppModel: ObservableObject {
     }
 
     func activateJob() {
-        guard !demoMode, !albumOnly, let config = job else { return }
+        guard !demoMode, let config = job else { return }
         if savedCatalogJob != config.id {
             savedCatalogJob = config.id
             loadingSavedCatalogs = true
@@ -588,35 +607,6 @@ final class AppModel: ObservableObject {
         }
         refreshIndex(force: true)
         poll()
-    }
-
-    // A separate album can browse the output of an already-running version.
-    // Only the recovery window owns workers and writes background catalogs.
-    func browseAlbum(at folder: URL) async throws {
-        guard albumOnly else { return }
-        let config = try JobFiles.read(RecoveryConfig.self, from: folder.appendingPathComponent("工作設定.json"))
-        guard config.ownerUID == getuid(), config.jobURL.standardizedFileURL == folder.standardizedFileURL else {
-            throw RecoveryError(t("open_job"))
-        }
-        job = config
-        mediaFilter = .all
-        var lastState: RecoveryState?
-        repeat {
-            guard !Task.isCancelled else { return }
-            let current = try? JobFiles.read(RecoveryState.self, from: config.stateURL)
-            if lastState == nil || current?.found != lastState?.found || current?.phase != lastState?.phase {
-                indexing = true
-                let snapshot = await Task.detached(priority: .utility) {
-                    (MediaIndex.read(folder), ComparisonFiles.read(folder), PhotoCatalog.read(folder), VideoCatalog.read(folder))
-                }.value
-                guard !Task.isCancelled else { indexing = false; return }
-                index = snapshot.0; comparison = snapshot.1; photoCatalog = snapshot.2; videoCatalog = snapshot.3
-                indexing = false
-            }
-            lastState = current
-            guard current?.phase.active == true else { return }
-            try await Task.sleep(for: .seconds(30))
-        } while !Task.isCancelled
     }
 
     func newScan() {
@@ -644,14 +634,21 @@ final class AppModel: ObservableObject {
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         if panel.runModal() == .OK, let url = panel.url {
-            do {
-                let config = try JobFiles.read(RecoveryConfig.self, from: url.appendingPathComponent("工作設定.json"))
-                guard config.jobURL.standardizedFileURL == url.standardizedFileURL else { throw RecoveryError("工作資料夾已搬移。繼續掃描需要原來的路徑；已有檔案可直接在 Finder 開啟。") }
-                guard config.ownerUID == getuid() else { throw RecoveryError("這個工作由其他使用者建立。") }
-                remember(config)
-                selectJob(config)
-            } catch { self.error = error.localizedDescription }
+            do { try openExistingJob(at: url) }
+            catch { self.error = error.localizedDescription }
         }
+    }
+
+    private func validatedJob(at folder: URL) throws -> RecoveryConfig {
+        let config = try JobFiles.read(RecoveryConfig.self, from: folder.appendingPathComponent("工作設定.json"))
+        guard config.jobURL.standardizedFileURL == folder.standardizedFileURL else { throw RecoveryError("工作資料夾已搬移。繼續掃描需要原來的路徑；已有檔案可直接在 Finder 開啟。") }
+        guard config.ownerUID == getuid() else { throw RecoveryError("這個工作由其他使用者建立。") }
+        return config
+    }
+    func openExistingJob(at folder: URL) throws {
+        let config = try validatedJob(at: folder)
+        remember(config)
+        selectJob(config)
     }
 
     func mountSourceReadOnly() {
@@ -744,31 +741,31 @@ final class AppModel: ObservableObject {
         catch { self.error = error.localizedDescription }
     }
     func refreshPhotoCatalog() {
-        guard !demoMode, !albumOnly, !loadingSavedCatalogs, !cataloging, !busy, !comparisonRunning, comparison?.phase == "complete", let job else { return }
+        guard !demoMode, !loadingSavedCatalogs, !cataloging, !busy, !comparisonRunning, comparison?.phase == "complete", let job else { return }
         let signature = "\(job.id):\(mediaRevision):\(comparison?.updated ?? 0)"
         guard lastCatalogSignature != signature else { return }
         lastCatalogSignature = signature
         cataloging = true
-        let cache = photoCatalog, id = job.id
+        let cache = photoCatalog, id = job.id, destination = job.id == browsedJobID ? nil : job.jobURL
         let allItems = index.items, snapshot = comparison
         Task {
             let updated = await Task.detached(priority: .utility) {
                 let items = allItems.filter { $0.kind == .photo && !$0.isThumbnail && snapshot?.record(for: $0)?.status != "existing" }
-                return PhotoCatalog.build(items, job: job.jobURL, cached: cache)
+                return PhotoCatalog.build(items, job: destination, cached: cache)
             }.value
             if self.job?.id == id { photoCatalog = updated }
             cataloging = false
         }
     }
     func refreshVideoCatalog() {
-        guard !demoMode, !albumOnly, !loadingSavedCatalogs, !videoCataloging, [.all, .video].contains(mediaFilter), let job else { return }
+        guard !demoMode, !loadingSavedCatalogs, !videoCataloging, [.all, .video].contains(mediaFilter), let job else { return }
         let signature = "\(job.id):\(mediaRevision)"
         guard lastVideoCatalogSignature != signature else { return }
         lastVideoCatalogSignature = signature
         videoCataloging = true
-        let items = index.items, cache = videoCatalog
+        let items = index.items, cache = videoCatalog, destination = job.id == browsedJobID ? nil : job.jobURL
         videoCatalogTask = Task { [weak self] in
-            let worker = Task.detached(priority: .utility) { await VideoCatalog.build(items, job: job.jobURL, cached: cache) }
+            let worker = Task.detached(priority: .utility) { await VideoCatalog.build(items, job: destination, cached: cache) }
             let updated = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
             guard let self, !Task.isCancelled, self.job?.id == job.id else { return }
             self.videoCatalog = updated; self.videoCataloging = false; self.videoCatalogTask = nil

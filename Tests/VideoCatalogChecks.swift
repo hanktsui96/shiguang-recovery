@@ -30,6 +30,8 @@ import CryptoKit
         let facts = await VideoCatalog.inspect(media)
         precondition(facts.date == "2015-12-31" && facts.year == 2015, "Use the embedded recording date and its timezone")
         precondition(facts.dateSource == "uiso/date")
+        let browsed = await VideoCatalog.build([media], job: nil, cached: VideoCatalog())
+        precondition(browsed.facts(for: media)?.year == 2015 && !FileManager.default.fileExists(atPath: folder.appendingPathComponent("影片日期索引.json").path))
         let cached = await VideoCatalog.build([media], job: folder, cached: VideoCatalog())
         precondition(cached.facts(for: media)?.date == "2015-12-31")
         precondition(VideoCatalog.read(folder).facts(for: media)?.date == "2015-12-31")

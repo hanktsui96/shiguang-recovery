@@ -31,6 +31,8 @@ import UniformTypeIdentifiers
         let facts = PhotoCatalog.inspect(item)
         precondition(facts.date == "2011-03-25" && facts.year == 2011 && facts.width == 20)
         precondition(facts.dateSource == "Exif.DateTimeOriginal")
+        let browsed = PhotoCatalog.build([item], job: nil, cached: PhotoCatalog())
+        precondition(browsed.facts(for: item)?.year == 2011 && !FileManager.default.fileExists(atPath: folder.appendingPathComponent("相片日期索引.json").path))
         let output = PhotoCatalog.build([item], job: folder, cached: PhotoCatalog())
         precondition(output.facts(for: item)?.date == "2011-03-25")
         precondition(PhotoCatalog.read(folder).facts(for: item)?.date == "2011-03-25")
