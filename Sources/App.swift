@@ -2,6 +2,7 @@ import SwiftUI
 import AppKit
 import QuickLookThumbnailing
 import Combine
+import AVKit
 
 private let xpBlue = Color(red: 0.04, green: 0.25, blue: 0.77)
 private let xpInk = Color(red: 0.10, green: 0.14, blue: 0.20)
@@ -110,6 +111,9 @@ private struct RootView: View {
         .background(WindowSetup())
         .environment(\.layoutDirection, model.language.isRTL ? .rightToLeft : .leftToRight)
         .onReceive(timer) { _ in model.poll() }
+        .sheet(item: $model.previewItem) { item in
+            MediaPreview(item: item).environmentObject(model)
+        }
         .alert(model.t("error"), isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {
             Button(model.t("ok")) { model.error = nil }
         } message: { Text(model.error ?? "") }
@@ -385,6 +389,10 @@ private struct ProgressStrip: View {
                     Image(systemName: state.phase == .paused ? "pause.circle.fill" : state.phase == .failed ? "exclamationmark.triangle.fill" : "externaldrive.fill").foregroundStyle(state.phase == .failed ? .orange : xpBlue).frame(width: 22)
                     Text(model.phaseTitle).frame(width: 110, alignment: .leading).lineLimit(1)
                     XPProgress(fraction: state.fraction)
+                    Label(state.scanSpeedLabel(), systemImage: "speedometer")
+                        .font(.system(size: 11, design: .monospaced)).monospacedDigit()
+                        .frame(width: 110, alignment: .trailing)
+                        .help(model.t("tip_scan_speed")).accessibilityLabel(model.t("scan_speed") + " " + state.scanSpeedLabel())
                     Text("\(formattedBytes(state.offset)) / \(formattedBytes(state.total))").font(.system(size: 11, design: .monospaced)).frame(width: 180, alignment: .trailing)
                     Button { model.openLog() } label: { Image(systemName: "doc.text.magnifyingglass") }.buttonStyle(.plain).help(state.message).accessibilityLabel(model.t("log")).disabled(model.demoMode)
                 }
@@ -506,7 +514,18 @@ private final class ThumbnailCache: @unchecked Sendable {
     func image(for item: RecoveredMedia) async -> NSImage? {
         let key = "\(item.url.path):\(item.size):\(item.modified.timeIntervalSince1970)"
         if let cached = cache.object(forKey: key as NSString) { return cached }
-        return await withCheckedContinuation { continuation in
+        if item.kind == .photo, let decoded = await PhotoRenderer.shared.thumbnail(for: item, maxPixelSize: 340) {
+            let image = NSImage(cgImage: decoded, size: .zero)
+            cache.setObject(image, forKey: key as NSString)
+            return image
+        }
+        if item.kind == .video && ["mpg", "mpeg", "m2v"].contains(item.url.pathExtension.lowercased()),
+           let decoded = await VideoDecoder.thumbnail(for: item, maxPixelSize: 340) {
+            let image = NSImage(cgImage: decoded, size: .zero)
+            cache.setObject(image, forKey: key as NSString)
+            return image
+        }
+        let quickLook: NSImage? = await withCheckedContinuation { continuation in
             let request = QLThumbnailGenerator.Request(fileAt: item.url, size: CGSize(width: 340, height: 250), scale: 1, representationTypes: .thumbnail)
             QLThumbnailGenerator.shared.generateBestRepresentation(for: request) { result, _ in
                 let image = result?.nsImage
@@ -514,6 +533,13 @@ private final class ThumbnailCache: @unchecked Sendable {
                 continuation.resume(returning: image)
             }
         }
+        if let quickLook { return quickLook }
+        if item.kind == .video, let decoded = await VideoDecoder.thumbnail(for: item, maxPixelSize: 340) {
+            let image = NSImage(cgImage: decoded, size: .zero)
+            cache.setObject(image, forKey: key as NSString)
+            return image
+        }
+        return nil
     }
 }
 
@@ -535,7 +561,7 @@ private struct MediaTile: View {
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
-            Button { NSWorkspace.shared.open(item.url) } label: {
+            Button { model.openMedia(item) } label: {
                 ZStack(alignment: .bottomTrailing) {
                     Rectangle().fill(Color(red: 0.94, green: 0.95, blue: 0.96))
                     if let thumbnail = preview.thumbnail {
@@ -555,12 +581,117 @@ private struct MediaTile: View {
         }
         .task(id: "\(item.id):\(item.size):\(item.modified.timeIntervalSince1970)") { await preview.load(item) }
         .contextMenu {
-            Button(model.t("files")) { NSWorkspace.shared.open(item.url) }
+            Button(model.t("files")) { model.openMedia(item) }
             Button(model.t("reveal")) { NSWorkspace.shared.activateFileViewerSelecting([item.url]) }
             if let original = model.match(for: item)?.original, status == "existing", !original.isEmpty {
                 Button(model.t("original_reveal")) { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: original)]) }
             }
         }
+    }
+}
+
+@MainActor private final class PreviewSession: ObservableObject {
+    @Published var image: NSImage?
+    @Published var player: AVPlayer?
+    @Published var loading = true
+    @Published var failed = false
+    private var observation: NSKeyValueObservation?
+    private var playbackFailure: AnyCancellable?
+    private var generation = UUID()
+
+    func load(_ media: RecoveredMedia) async {
+        stop()
+        let token = generation
+        loading = true; failed = false
+        if media.kind == .video {
+            do {
+                let asset = try await VideoDecoder.playableAsset(for: media)
+                guard generation == token, !Task.isCancelled else { return }
+                let item = AVPlayerItem(asset: asset)
+                player = AVPlayer(playerItem: item) // User starts playback; no autoplay.
+                observation = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.generation == token else { return }
+                        if item.status == .readyToPlay { self.loading = false }
+                        else if item.status == .failed { self.loading = false; self.failed = true; self.player?.pause() }
+                    }
+                }
+                playbackFailure = NotificationCenter.default.publisher(for: .AVPlayerItemFailedToPlayToEndTime, object: item)
+                    .receive(on: DispatchQueue.main).sink { [weak self] _ in
+                        self?.loading = false; self?.failed = true; self?.player?.pause()
+                    }
+            } catch {
+                guard generation == token else { return }
+                failed = true; loading = false
+            }
+        } else {
+            let decoded = await PhotoRenderer.shared.thumbnail(for: media, maxPixelSize: 2400)
+            guard generation == token, !Task.isCancelled else { return }
+            image = decoded.map { NSImage(cgImage: $0, size: .zero) }
+            failed = image == nil; loading = false
+        }
+    }
+    func stop() {
+        generation = UUID()
+        observation = nil; playbackFailure = nil
+        player?.pause(); player?.replaceCurrentItem(with: nil); player = nil; image = nil
+    }
+}
+
+// Use AppKit directly: some macOS/SDK combinations cannot instantiate the
+// generic _AVKit_SwiftUI.VideoPlayer metadata at runtime.
+private struct NativeVideoPlayer: NSViewRepresentable {
+    let player: AVPlayer
+    func makeNSView(context: Context) -> AVPlayerView {
+        let view = AVPlayerView()
+        view.controlsStyle = .floating
+        view.player = player
+        return view
+    }
+    func updateNSView(_ view: AVPlayerView, context: Context) {
+        if view.player !== player { view.player = player }
+    }
+    static func dismantleNSView(_ view: AVPlayerView, coordinator: ()) { view.player = nil }
+}
+
+private struct MediaPreview: View {
+    @EnvironmentObject var model: AppModel
+    let item: RecoveredMedia
+    @StateObject private var session = PreviewSession()
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                Image(systemName: item.kind == .video ? "film" : "photo")
+                Text(item.name).lineLimit(1).truncationMode(.middle)
+                Spacer()
+                Button { NSWorkspace.shared.open(item.url) } label: { Image(systemName: "arrow.up.forward.app") }
+                    .help(model.t("open_external")).accessibilityLabel(model.t("open_external"))
+                Button { NSWorkspace.shared.activateFileViewerSelecting([item.url]) } label: { Image(systemName: "folder") }
+                    .help(model.t("reveal")).accessibilityLabel(model.t("reveal"))
+                Button { model.previewItem = nil } label: { Image(systemName: "xmark") }
+                    .keyboardShortcut(.cancelAction).help(model.t("close")).accessibilityLabel(model.t("close"))
+            }.buttonStyle(.plain).font(.system(size: 14)).foregroundStyle(.white)
+                .padding(14).background(LinearGradient(colors: [xpBlue, Color(red: 0.19, green: 0.46, blue: 0.90)], startPoint: .top, endPoint: .bottom))
+            ZStack {
+                Color.black
+                if !session.failed {
+                    if let player = session.player { NativeVideoPlayer(player: player) }
+                    if let image = session.image { Image(nsImage: image).resizable().scaledToFit().padding(8) }
+                }
+                if session.loading { ProgressView().controlSize(.large).tint(.white) }
+                if session.failed {
+                    Label(model.t("preview_unavailable"), systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.white).help(model.t("tip_preview_unavailable"))
+                }
+            }
+            HStack {
+                Text(item.url.pathExtension.uppercased())
+                Spacer()
+                Text(formattedBytes(item.size))
+            }.font(.system(size: 11, design: .monospaced)).padding(10).background(xpCream)
+        }.frame(width: 860, height: 620).overlay(Rectangle().stroke(xpBlue, lineWidth: 2))
+            .task(id: item.id) { await session.load(item) }
+            .onDisappear { session.stop() }
     }
 }
 

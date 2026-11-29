@@ -2,7 +2,7 @@ import Foundation
 @main enum InterfaceChecks {
     @MainActor static func main() throws {
         let table = try JSONDecoder().decode(I18n.Table.self, from: Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1])))
-        let keys = ["start", "pause", "resume", "compare", "existing", "unmatched", "pending", "read_only", "scan", "files", "history"]
+        let keys = ["start", "pause", "resume", "compare", "existing", "unmatched", "pending", "read_only", "scan", "files", "history", "scan_speed", "tip_scan_speed", "close", "preview_unavailable"]
         for language in InterfaceLanguage.allCases {
             for key in keys {
                 let value = I18n.text(key, language: language, table: table)
@@ -16,6 +16,9 @@ import Foundation
         let date = Date(timeIntervalSince1970: 1_000_000)
         let items = (0..<5).map { RecoveredMedia(url: URL(fileURLWithPath: "/tmp/DEMO/f\($0).jpg"), size: 1000, modified: date, kind: .photo, isThumbnail: $0 == 4, isBroken: false) }
         model.index = MediaIndex(items: items, bytes: 5000)
+        model.openMedia(items[0])
+        precondition(model.previewItem?.id == items[0].id, "Photos must open inside the app")
+        model.previewItem = nil
         var records: [String: FileComparison] = [:]
         for (i, status) in ["existing", "unmatched", "error"].enumerated() { records[items[i].id] = FileComparison(size: 1000, modified: date.timeIntervalSince1970, status: status, original: "/tmp/DEMO/original.jpg", reason: "fixture") }
         records[items[4].id] = FileComparison(size: 1000, modified: date.timeIntervalSince1970, status: "existing", original: "", reason: "fixture")

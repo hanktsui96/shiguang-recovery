@@ -30,6 +30,7 @@ final class AppModel: ObservableObject {
     @Published var error: String?
     @Published var job: RecoveryConfig?
     @Published var state: RecoveryState?
+    @Published var previewItem: RecoveredMedia?
     @Published var index = MediaIndex(items: [], bytes: 0)
     @Published var recentJobs: [RecoveryConfig] = []
     @Published var mediaFilter: MediaKind = .photo
@@ -74,6 +75,10 @@ final class AppModel: ObservableObject {
     func decorative(_ key: String) -> String { martianMode ? MartianProfile.decorate(t(key)) : t(key) }
     func chooseLanguage(_ value: InterfaceLanguage) { language = value; martianMode = false }
     func chooseMartian(_ value: MartianProfile) { language = value.language; martianMode = true }
+    func openMedia(_ item: RecoveredMedia) {
+        if item.kind == .photo || item.kind == .video { previewItem = item }
+        else { NSWorkspace.shared.open(item.url) }
+    }
     func match(for item: RecoveredMedia) -> FileComparison? { comparison?.record(for: item) }
     func matchStatus(_ item: RecoveredMedia) -> String { match(for: item)?.status ?? "pending" }
     var photoYears: [Int] {

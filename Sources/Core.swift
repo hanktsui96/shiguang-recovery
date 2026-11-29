@@ -293,6 +293,37 @@ struct RecoveryState: Codable, Equatable {
     var readErrors: Int = 0
     var remountMessage: String = ""
     var fraction: Double { total > 0 ? min(1, max(0, Double(offset) / Double(total))) : 0 }
+    func scanSpeedLabel(at now: Date = Date()) -> String {
+        guard phase == .scanning, now.timeIntervalSince(updatedAt) <= 5,
+              bytesPerSecond.isFinite, bytesPerSecond >= 0 else { return "— MB/s" }
+        return String(format: "%.1f MB/s", bytesPerSecond / 1_000_000)
+    }
+}
+
+// Scan-position throughput, averaged over recent progress reports. Monotonic
+// time avoids clock adjustments; resume/pass changes always get a new baseline.
+struct ScanSpeedMeter {
+    private var samples: [(time: Double, offset: Int64)] = []
+    private var pass = 0
+    private var lastAdvance = 0.0
+    mutating func reset(offset: Int64, pass: Int, at time: Double) {
+        samples = [(time, offset)]; self.pass = pass; lastAdvance = time
+    }
+    mutating func record(offset: Int64, pass: Int, at time: Double) -> Double {
+        guard let last = samples.last, time > last.time, offset >= last.offset, pass == self.pass else {
+            reset(offset: offset, pass: pass, at: time); return 0
+        }
+        if offset > last.offset { lastAdvance = time }
+        samples.append((time, offset))
+        return value(at: time)
+    }
+    mutating func value(at time: Double) -> Double {
+        while samples.count > 2 && samples[1].time <= time - 5 { samples.removeFirst() }
+        guard let first = samples.first, let last = samples.last,
+              time >= last.time, time - lastAdvance < 5, time > first.time else { return 0 }
+        let rate = Double(last.offset - first.offset) / (time - first.time)
+        return rate.isFinite ? max(0, rate) : 0
+    }
 }
 
 enum JobFiles {

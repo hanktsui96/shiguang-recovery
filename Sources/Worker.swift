@@ -14,8 +14,7 @@ final class RecoveryWorker {
     var lockFD: Int32 = -1
     var hasLock = false
     var assertionID: IOPMAssertionID = 0
-    var previousOffset: Int64 = 0
-    var previousProgressTime = Date()
+    var speedMeter = ScanSpeedMeter()
     var resultOK = false
     var receivedResult = false
     var stopReason: String?
@@ -143,7 +142,7 @@ final class RecoveryWorker {
         state.phase = .scanning
         state.enginePID = engine.processIdentifier
         state.message = resume ? "已從上次進度繼續搜尋。找回的檔案會直接存到結果資料夾。" : "正以唯讀方式搜尋來源；找回的檔案會直接存到結果資料夾。"
-        previousOffset = state.offset
+        speedMeter.reset(offset: state.offset, pass: state.pass, at: ProcessInfo.processInfo.systemUptime)
         saveState()
 
         IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleSystemSleep as CFString,
@@ -207,14 +206,11 @@ final class RecoveryWorker {
         guard let event = try? JSONSerialization.jsonObject(with: data) as? [String: Any], let kind = event["event"] as? String else { return }
         if kind == "progress" {
             let offset = (event["offset"] as? NSNumber)?.int64Value ?? state.offset
-            let now = Date()
-            let dt = now.timeIntervalSince(previousProgressTime)
-            if offset > previousOffset, dt > 0.1 { state.bytesPerSecond = Double(offset - previousOffset) / dt }
-            previousOffset = offset
-            previousProgressTime = now
+            let pass = (event["pass"] as? NSNumber)?.intValue ?? 0
+            state.bytesPerSecond = speedMeter.record(offset: offset, pass: pass, at: ProcessInfo.processInfo.systemUptime)
             state.offset = offset
             state.total = (event["total"] as? NSNumber)?.int64Value ?? state.total
-            state.pass = (event["pass"] as? NSNumber)?.intValue ?? 0
+            state.pass = pass
             state.found = max(state.found, (event["found"] as? NSNumber)?.intValue ?? 0)
             state.elapsed = (event["elapsed"] as? NSNumber)?.doubleValue ?? 0
             saveState()
@@ -237,12 +233,14 @@ final class RecoveryWorker {
         stopSent = true
         stoppedAt = Date()
         state.phase = .pausing
+        state.bytesPerSecond = 0
         state.message = reason ?? "正在儲存進度，已找回的檔案會保留。"
         // The engine checks this flag at safe checkpoints and saves photorec.ses.
         signalDelivered = kill(engine.processIdentifier, SIGINT) == 0
     }
 
     func tick() {
+        if state.phase == .scanning { state.bytesPerSecond = speedMeter.value(at: ProcessInfo.processInfo.systemUptime) }
         if stopSent && !signalDelivered { signalDelivered = kill(engine.processIdentifier, SIGINT) == 0 }
         let control = config.jobURL.appendingPathComponent("暫停請求")
         if FileManager.default.fileExists(atPath: control.path) { requestStop(nil) }
@@ -314,6 +312,7 @@ final class RecoveryWorker {
         try? dropPrivileges()
         remountReadOnly()
         state.phase = .failed
+        state.bytesPerSecond = 0
         state.message = error.localizedDescription
         state.enginePID = 0
         saveState()

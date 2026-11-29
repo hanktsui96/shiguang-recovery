@@ -2,6 +2,7 @@
 """End-to-end checks use synthetic images only, never the user's physical HDD."""
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -108,6 +109,13 @@ duplicate = execute(config)
 duplicate_code, _, duplicate_error = wait_for(duplicate)
 assert duplicate_code != 0 and "已在執行" in duplicate_error, duplicate_error
 assert state(config)["phase"] == "scanning", "Duplicate launch corrupted active state"
+deadline = time.monotonic() + 15
+while time.monotonic() < deadline and state(config).get("bytesPerSecond", 0) <= 0:
+    assert process.poll() is None, (process.communicate(), state(config))
+    time.sleep(0.02)
+rate = state(config).get("bytesPerSecond", 0)
+assert math.isfinite(rate) and rate > 0, state(config)
+print("PASS: live worker reports finite positive scan throughput", flush=True)
 (config.parent / "暫停請求").write_text("pause\n")
 code, out, err = wait_for(process)
 assert code == 0 and state(config)["phase"] == "paused", (code, err, state(config))

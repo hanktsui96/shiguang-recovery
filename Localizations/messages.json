@@ -987,13 +987,13 @@
     "hi": "लोड हो रहा है"
   },
   "preview_unavailable": {
-    "zh-Hant": "無預覽",
-    "yue-Hant": "冇預覽",
-    "en": "No preview",
-    "ja": "プレビューなし",
-    "fr": "Sans aperçu",
-    "th": "ไม่มีตัวอย่าง",
-    "hi": "पूर्वावलोकन नहीं"
+    "zh-Hant": "無法預覽",
+    "yue-Hant": "預覽唔到",
+    "en": "Preview unavailable",
+    "ja": "プレビューできません",
+    "fr": "Aperçu indisponible",
+    "th": "แสดงตัวอย่างไม่ได้",
+    "hi": "पूर्वावलोकन उपलब्ध नहीं"
   },
   "more": {
     "zh-Hant": "更多",
@@ -1087,33 +1087,12 @@
   },
   "close": {
     "zh-Hant": "關閉",
-    "yue-Hant": "關閉",
+    "yue-Hant": "閂埋",
     "en": "Close",
     "ja": "閉じる",
     "fr": "Fermer",
     "th": "ปิด",
-    "hi": "बंद करें",
-    "ko": "닫기",
-    "vi": "Đóng",
-    "ms": "Tutup",
-    "id": "Tutup",
-    "es": "Cerrar",
-    "pt": "Fechar",
-    "de": "Schließen",
-    "it": "Chiudi",
-    "nl": "Sluiten",
-    "ru": "Закрыть",
-    "uk": "Закрити",
-    "pl": "Zamknij",
-    "tr": "Kapat",
-    "el": "Κλείσιμο",
-    "fi": "Sulje",
-    "sv": "Stäng",
-    "ar": "إغلاق",
-    "he": "סגירה",
-    "bn": "বন্ধ",
-    "ta": "மூடு",
-    "ur": "بند کریں"
+    "hi": "बंद करें"
   },
   "tip_compare": {
     "zh-Hant": "比對完整檔案內容；只有內容完全相同才列為現有。請先暫停掃描。",
@@ -1351,5 +1330,38 @@
     "yue-Hant": "包括未知日期",
     "en": "Include unknown dates",
     "ja": "日付不明も含む"
+  },
+  "scan_speed": {
+    "zh-Hant": "掃描速度",
+    "yue-Hant": "掃描速度",
+    "en": "Scan speed",
+    "ja": "スキャン速度",
+    "fr": "Vitesse de scan",
+    "th": "ความเร็วสแกน",
+    "hi": "स्कैन गति"
+  },
+  "tip_scan_speed": {
+    "zh-Hant": "最近數秒的掃描速度（MB/s）。暫停或等候資料時不顯示舊速度。",
+    "yue-Hant": "最近幾秒嘅掃描速度（MB/s）。暫停或者等資料時唔會顯示舊速度。",
+    "en": "Recent scan throughput in MB/s. Paused or stale readings are cleared.",
+    "ja": "直近数秒のスキャン速度（MB/s）。一時停止中や古い測定値は表示しません。",
+    "fr": "Débit récent en Mo/s. Les valeurs en pause ou périmées sont effacées.",
+    "th": "ความเร็วสแกนล่าสุดเป็น MB/s ล้างค่าเมื่อพักหรือข้อมูลเก่า",
+    "hi": "हाल के स्कैन की गति MB/s में। रुके या पुराने आँकड़े नहीं दिखाए जाते।"
+  },
+  "open_external": {
+    "zh-Hant": "以其他程式開啟",
+    "yue-Hant": "用其他程式開",
+    "en": "Open in another app",
+    "ja": "別のアプリで開く",
+    "fr": "Ouvrir dans une autre app",
+    "th": "เปิดในแอปอื่น",
+    "hi": "अन्य ऐप में खोलें"
+  },
+  "tip_preview_unavailable": {
+    "zh-Hant": "檔案可能不完整或目前解碼器不支援。可用右上角按鈕以其他程式開啟；原始恢復檔案仍會保留。",
+    "yue-Hant": "檔案可能唔完整或者解碼器未支援。可以用右上角掣喺其他程式開；恢復檔會保留。",
+    "en": "The file may be incomplete or unsupported. Try another app using the top-right button. The recovered file is retained.",
+    "ja": "ファイルが不完全か、デコーダーが未対応の可能性があります。右上のボタンで別のアプリを試せます。復元ファイルは保持します。"
   }
 }

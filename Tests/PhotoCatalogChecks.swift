@@ -34,6 +34,14 @@ import UniformTypeIdentifiers
         let output = PhotoCatalog.build([item], job: folder, cached: PhotoCatalog())
         precondition(output.facts(for: item)?.date == "2011-03-25")
         precondition(PhotoCatalog.read(folder).facts(for: item)?.date == "2011-03-25")
+        // Refresh old RAW metadata caches after the decoder selection changes.
+        let rawURL = folder.appendingPathComponent("cache.sr2")
+        try FileManager.default.copyItem(at: imageURL, to: rawURL)
+        let rawItem = MediaIndex.readFixture(rawURL)
+        var old = PhotoCatalog(); old.version = 1
+        old.files[rawItem.id] = PhotoFacts(size: rawItem.size, modified: rawItem.modified.timeIntervalSince1970, width: 0, height: 0)
+        let migrated = PhotoCatalog.build([rawItem], job: folder, cached: old)
+        precondition(migrated.version == 2 && migrated.facts(for: rawItem)?.date == "2011-03-25")
         let missing = folder.appendingPathComponent("no-date.jpg")
         let plain = CGImageDestinationCreateWithURL(missing as CFURL, UTType.jpeg.identifier as CFString, 1, nil)!
         CGImageDestinationAddImage(plain, context.makeImage()!, nil);precondition(CGImageDestinationFinalize(plain))

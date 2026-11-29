@@ -32,6 +32,20 @@ import Darwin
         let hostile = "a'`touch /tmp/SHOULD_NOT_EXIST`$(id) b"
         let quoted = try Commands.run("/bin/sh", ["-c", "printf '%s' " + shellQuote(hostile)])
         guard quoted.text == hostile else { fatalError("Shell quoting failed") }
+        var meter = ScanSpeedMeter()
+        meter.reset(offset: 600_000_000_000, pass: 0, at: 1000)
+        precondition(meter.record(offset: 600_100_000_000, pass: 0, at: 1001) == 100_000_000, "Resume must exclude paused time and old bytes")
+        precondition(meter.record(offset: 600_300_000_000, pass: 0, at: 1003) == 100_000_000)
+        precondition(meter.value(at: 1008) == 0, "Stalled scans must clear the old speed")
+        precondition(meter.record(offset: 10_000, pass: 1, at: 1009) == 0, "New passes need a new baseline")
+        precondition(meter.record(offset: 20_000, pass: 1, at: 1010) == 10_000)
+        precondition(meter.record(offset: 5_000, pass: 1, at: 1011) == 0, "Backward seeks must not create negative speeds")
+        var state = RecoveryState(phase: .scanning, message: "", bytesPerSecond: 103_000_000)
+        precondition(state.scanSpeedLabel(at: state.updatedAt) == "103.0 MB/s")
+        precondition(state.scanSpeedLabel(at: state.updatedAt.addingTimeInterval(6)) == "— MB/s")
+        state.phase = .paused
+        precondition(state.scanSpeedLabel() == "— MB/s")
+        print("PASS: recent scan throughput, resume baseline, stalled/backward/pass reset, paused and stale speed labels")
         print("PASS: read-only carving command and shell argument quoting; no physical drive needed")
     }
 }

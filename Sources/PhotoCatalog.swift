@@ -14,7 +14,7 @@ struct PhotoFacts: Codable {
 }
 
 struct PhotoCatalog: Codable {
-    var version = 1
+    var version = 2
     var files: [String: PhotoFacts] = [:]
     func facts(for item: RecoveredMedia) -> PhotoFacts? {
         guard let value = files[item.id], value.valid(for: item) else { return nil }
@@ -39,8 +39,7 @@ struct PhotoCatalog: Codable {
         guard let values = try? item.url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey]), values.isRegularFile == true, values.isSymbolicLink != true,
               Int64(values.fileSize ?? -1) == item.size,
               abs((values.contentModificationDate ?? .distantPast).timeIntervalSince1970 - item.modified.timeIntervalSince1970) < 0.002,
-              let image = CGImageSourceCreateWithURL(item.url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
-              let properties = CGImageSourceCopyPropertiesAtIndex(image, 0, [kCGImageSourceShouldCache: false] as CFDictionary) as? [CFString: Any] else { return facts }
+              let properties = PhotoDecoder.properties(for: item) else { return facts }
         facts.width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
         facts.height = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
         let exif = properties[kCGImagePropertyExifDictionary] as? [CFString: Any] ?? [:]
@@ -53,9 +52,10 @@ struct PhotoCatalog: Codable {
     static func build(_ items: [RecoveredMedia], job: URL, cached: PhotoCatalog) -> PhotoCatalog {
         var result = cached
         for item in items where item.kind == .photo && !item.isThumbnail {
-            if result.facts(for: item) != nil { continue }
+            if result.facts(for: item) != nil && !(cached.version < 2 && PhotoDecoder.isSonyRAW(item.url)) { continue }
             result.files[item.id] = autoreleasepool { inspect(item) }
         }
+        result.version = 2
         if let data = try? JSONEncoder().encode(result) { try? data.write(to: job.appendingPathComponent("相片日期索引.json"), options: .atomic) }
         return result
     }
