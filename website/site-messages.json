@@ -279,14 +279,14 @@
     "en": "Download the local macOS recovery app."
   },
   "package_tip": {
-    "zh-Hant": "1.2.6 · Apple Silicon · macOS 14 或更新版本。使用臨時簽章，尚未經 Apple 公證。",
-    "yue-Hant": "1.2.6 · Apple Silicon · macOS 14 或更新版本。使用臨時簽章，尚未經 Apple 公證。",
-    "en": "Version 1.2.6 · Apple Silicon · macOS 14 or later. Ad-hoc signed; not notarized."
+    "zh-Hant": "1.4.0 · Apple Silicon · macOS 14 或更新版本。使用臨時簽章，尚未經 Apple 公證。",
+    "yue-Hant": "1.4.0 · Apple Silicon · macOS 14 或更新版本。使用臨時簽章，尚未經 Apple 公證。",
+    "en": "Version 1.4.0 · Apple Silicon · macOS 14 or later. Ad-hoc signed; not notarized."
   },
   "requirements_tip": {
-    "zh-Hant": "macOS 14+、Apple Silicon。「現有檔案比對」需要 Apple 命令列工具中的 Python 3。掃描實體硬碟時，結果須存到另一顆實體磁碟。 M2TS／MTS／TS 相容預覽最長約 20 秒，可選用本機 FFmpeg，未隨程式分發。",
-    "yue-Hant": "macOS 14+、Apple Silicon。「現有檔案比對」需要 Apple 命令列工具中的 Python 3。掃描實體硬碟時，結果須存到另一顆實體磁碟。 M2TS／MTS／TS 相容預覽最長約 20 秒，可選用本機 FFmpeg，未隨程式分發。",
-    "en": "macOS 14+, Apple Silicon, and Apple Command Line Tools / Python 3 for existing-file comparison. Physical-drive recovery requires a separate destination drive. M2TS/MTS/TS compatibility previews optionally use local FFmpeg (not bundled), up to about 20 seconds."
+    "zh-Hant": "macOS 14+、Apple Silicon。現有檔案比對需 Apple 命令列工具 Python 3；結果須另存實體磁碟。FFmpeg、Ollama 與視覺模型為選用依賴，未隨程式分發。較大或難解碼影片可能只預覽開頭約 20 秒。",
+    "yue-Hant": "macOS 14+、Apple Silicon。現有檔案比對需 Apple 命令列工具 Python 3；結果須另存實體磁碟。FFmpeg、Ollama 與視覺模型為選用依賴，未隨程式分發。較大或難解碼影片可能只預覽開頭約 20 秒。",
+    "en": "macOS 14+, Apple Silicon; Apple Command Line Tools / Python 3 for comparison. Save to a separate physical drive. FFmpeg, Ollama and vision models are optional and not bundled. Larger or difficult videos may preview only the first roughly 20 seconds."
   },
   "verify_tip": {
     "zh-Hant": "使用你信任的工具，檢查原始碼、權限與實際檢查紀錄。",
@@ -299,9 +299,9 @@
     "en": "Illustrative demo using an AI-generated home image. These are not recovered user files. The website does not scan disks."
   },
   "local_tip": {
-    "zh-Hant": "恢復程式在本機執行；原始碼沒有相片上傳、追蹤分析或遠端 AI 服務。",
-    "yue-Hant": "恢復程式在本機執行；原始碼沒有相片上傳、追蹤分析或遠端 AI 服務。",
-    "en": "The recovery app runs locally. Its source contains no photo upload, analytics or remote AI service."
+    "zh-Hant": "恢復與比對在本機進行。選用 Ollama 標籤只在按「分析畫面」後，把縮圖或最多三幀影片畫面送給本機視覺模型；沒有內建雲端 AI。",
+    "yue-Hant": "恢復同比對喺本機進行。選用 Ollama 標籤要按「分析畫面」，先會將縮圖或最多三幀影片畫面送俾本機視覺模型；冇內建雲端 AI。",
+    "en": "Recovery and comparison run locally. Optional Ollama labels send a thumbnail or up to three video frames to a local vision model only after Analyze. No built-in cloud AI."
   },
   "destination_tip": {
     "zh-Hant": "找回的檔案會寫入另一顆實體磁碟的指定位置。",
@@ -330,11 +330,11 @@
     "ja": "権限とデータの流れ"
   },
   "native_features": {
-    "zh-Hant": "拖曳與複製原檔・翻頁・收藏",
-    "yue-Hant": "拖曳與複製原檔・翻頁・收藏",
-    "zh-Hans": "拖放与复制原文件・翻页・收藏",
-    "yue-Hans": "拖放与复制原文件・翻页・收藏",
-    "en": "Drag & copy originals · Browse · Star",
-    "ja": "元ファイルのドラッグ・コピー・閲覧・お気に入り"
+    "zh-Hant": "多視窗・舊影片播放・本機標籤",
+    "yue-Hant": "多視窗・舊影片播放・本機標籤",
+    "zh-Hans": "多窗口・旧影片播放・本机标签",
+    "yue-Hans": "多窗口・旧影片播放・本机标签",
+    "en": "Multiple windows · Legacy video · Local labels",
+    "ja": "複数ウィンドウ・旧形式動画・ローカルラベル"
   }
 }
