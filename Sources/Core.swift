@@ -152,7 +152,31 @@ enum DiskInventory {
 
     static func physicalDevices(for path: URL) throws -> Set<String> {
         let root = try volumeRoot(for: path)
-        let vi = try info(root.path)
+        return try physicalDevices(volume: root.path)
+    }
+
+    // An elevated worker can inspect the kernel mount table without opening
+    // the user's output directory before it has dropped privileges.
+    static func mountedPhysicalDevices(containing path: URL) throws -> Set<String> {
+        var entries: UnsafeMutablePointer<statfs>?
+        let count = getmntinfo(&entries, MNT_NOWAIT)
+        guard count > 0, let entries else { throw RecoveryError("無法核對儲存卷宗。") }
+        var best = "", device = ""
+        for record in UnsafeBufferPointer(start: entries, count: Int(count)) {
+            let mount = withUnsafeBytes(of: record.f_mntonname) { String(cString: $0.bindMemory(to: CChar.self).baseAddress!) }
+            if (mount == "/" || path.path == mount || path.path.hasPrefix(mount + "/")), mount.count > best.count {
+                best = mount
+                device = withUnsafeBytes(of: record.f_mntfromname) { String(cString: $0.bindMemory(to: CChar.self).baseAddress!) }
+            }
+        }
+        guard device.hasPrefix("/dev/disk"), !(best == "/" && path.path.hasPrefix("/Volumes/")) else {
+            throw RecoveryError("找不到儲存位置所在的已掛載磁碟。")
+        }
+        return try physicalDevices(volume: device)
+    }
+
+    private static func physicalDevices(volume: String) throws -> Set<String> {
+        let vi = try info(volume)
         if let stores = vi["APFSPhysicalStores"] as? [[String: Any]], !stores.isEmpty {
             return try Set(stores.map { store in
                 guard let id = store["APFSPhysicalStore"] as? String else { throw RecoveryError("無法識別 APFS 實體磁碟。") }
@@ -202,6 +226,14 @@ struct RecoverySource: Codable, Hashable {
     var name: String { disk?.name ?? URL(fileURLWithPath: imagePath ?? "").lastPathComponent }
     var size: Int64 { disk?.size ?? imageSize ?? 0 }
     var isDevice: Bool { disk != nil }
+
+    func matches(_ other: RecoverySource) -> Bool {
+        if let disk, let target = other.disk {
+            return disk.id == target.id && disk.size == target.size && disk.mediaName == target.mediaName
+        }
+        guard let imagePath, let path = other.imagePath else { return false }
+        return imagePath == path && imageResourceID == other.imageResourceID && imageSize == other.imageSize
+    }
 
     static func image(_ url: URL) throws -> RecoverySource {
         let real = url.resolvingSymlinksInPath().standardizedFileURL
@@ -259,6 +291,75 @@ struct RecoveryConfig: Codable {
         let blockSize = max(512, source.disk?.blockSize ?? 512)
         return "partition_none,blocksize,\(blockSize),options,\(options),fileopt,everything,disable," + types.map { "\($0),enable" }.joined(separator: ",") + ",wholespace,search"
     }
+}
+
+/// Held across unmount, carving and read-only remount. Multiple writers can
+/// share a destination, but no scan may unmount another job's storage.
+final class ScanStorage {
+    struct Plan {
+        var modes: [String: Int32]
+        var output: Set<String>
+    }
+    private var descriptors: [Int32] = []
+
+    static func plan(source: RecoverySource, destination: URL, elevated: Bool = false, comparing: Bool = false) throws -> Plan {
+        let output = try elevated ? DiskInventory.mountedPhysicalDevices(containing: destination) : DiskInventory.physicalDevices(for: destination)
+        var modes = Dictionary(uniqueKeysWithValues: output.map { ("store-" + $0, LOCK_SH) })
+        if let disk = source.disk {
+            guard !output.contains(disk.device) else { throw RecoveryError("請把恢復結果儲存到另一顆實體磁碟。") }
+            modes["store-" + disk.device] = comparing ? LOCK_SH : LOCK_EX
+        } else {
+            let url = try source.checkedImageURL()
+            for device in try DiskInventory.physicalDevices(for: url) { modes["store-" + device] = LOCK_SH }
+            var info = stat()
+            guard stat(url.path, &info) == 0 else { throw CocoaError(.fileReadUnknown) }
+            modes["image-\(UInt32(bitPattern: info.st_dev))-\(info.st_ino)"] = LOCK_EX
+        }
+        return Plan(modes: modes, output: output)
+    }
+
+    static func directory(owner: UInt32) throws -> URL {
+        try JobFiles.supportURL(ownerUID: owner).appendingPathComponent("Locks", isDirectory: true)
+    }
+
+    static func outputLease(for destination: URL, owner: UInt32) throws -> ScanStorage {
+        let disks = try DiskInventory.physicalDevices(for: destination)
+        let plan = Plan(modes: Dictionary(uniqueKeysWithValues: disks.map { ("store-" + $0, LOCK_SH) }), output: disks)
+        try prepare(plan, owner: owner)
+        return try ScanStorage(plan, owner: owner)
+    }
+
+    static func prepare(_ plan: Plan, owner: UInt32) throws {
+        let root = try directory(owner: owner)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        for name in plan.modes.keys {
+            let fd = open(root.appendingPathComponent(name).path, O_RDONLY | O_NOFOLLOW | O_CREAT | O_CLOEXEC | O_NONBLOCK, 0o600)
+            guard fd >= 0 else { throw RecoveryError("無法建立磁碟工作鎖。") }
+            close(fd)
+        }
+    }
+
+    init(_ plan: Plan, owner: UInt32) throws {
+        let root = try Self.directory(owner: owner)
+        do {
+            for (name, mode) in plan.modes.sorted(by: { $0.key < $1.key }) {
+                let fd = open(root.appendingPathComponent(name).path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+                guard fd >= 0 else { throw RecoveryError("無法取得磁碟工作鎖。") }
+                descriptors.append(fd)
+                var info = stat()
+                guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_uid == owner,
+                      flock(fd, mode | LOCK_NB) == 0 else {
+                    throw RecoveryError("另一項工作正在使用這個來源或儲存磁碟。可以選另一顆磁碟，或先暫停相關工作。")
+                }
+            }
+        } catch { release(); throw error }
+    }
+
+    private func release() {
+        descriptors.forEach { close($0) }
+        descriptors.removeAll()
+    }
+    deinit { release() }
 }
 
 enum JobPhase: String, Codable {
@@ -337,11 +438,16 @@ enum JobFiles {
         try supportURL(ownerUID: config.ownerUID).appendingPathComponent("Locks/\(config.id).lock")
     }
 
-    static func launchConfig(_ config: RecoveryConfig) throws -> URL {
+    static func launchConfig(_ config: RecoveryConfig, prepareDiskLocks: Bool = true) throws -> URL {
         let support = try supportURL(ownerUID: config.ownerUID)
         let fm = FileManager.default
         for dir in ["Launch", "Locks"] {
             try fm.createDirectory(at: support.appendingPathComponent(dir, isDirectory: true), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        }
+        if prepareDiskLocks, let expected = config.source.disk {
+            let live = try DiskInventory.resolve(expected)
+            let plan = try ScanStorage.plan(source: RecoverySource(disk: live), destination: config.jobURL)
+            try ScanStorage.prepare(plan, owner: config.ownerUID)
         }
         let lock = try lockURL(config)
         let fd = open(lock.path, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
@@ -385,6 +491,10 @@ enum JobFiles {
         else { _ = try source.checkedImageURL() }
         let real = destination.resolvingSymlinksInPath().standardizedFileURL
         try DiskInventory.validateDestination(real, source: checked)
+        let plan = try ScanStorage.plan(source: checked, destination: real)
+        try ScanStorage.prepare(plan, owner: getuid())
+        let lease = try ScanStorage(plan, owner: getuid())
+        defer { withExtendedLifetime(lease) {} }
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.timeZone = TimeZone(identifier: "Asia/Shanghai")
@@ -398,7 +508,7 @@ enum JobFiles {
         try FileManager.default.createDirectory(at: job, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let config = RecoveryConfig(id: id, createdAt: Date(), ownerUID: getuid(), source: checked, jobPath: job.path, photos: photos, videos: videos, keepBroken: keepBroken)
         try write(config, to: config.configURL)
-        _ = try launchConfig(config)
+        _ = try launchConfig(config, prepareDiskLocks: false)
         try write(RecoveryState(phase: .preparing, message: "準備掃描；來源只會以唯讀方式開啟。", total: checked.size), to: config.stateURL)
         return config
     }

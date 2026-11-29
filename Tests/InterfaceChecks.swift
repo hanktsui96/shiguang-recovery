@@ -11,7 +11,31 @@ import Foundation
         }
         precondition(InterfaceLanguage.allCases.count == 30)
         precondition(Array(InterfaceLanguage.allCases.prefix(4)).map(\.name) == ["繁體中文", "繁體粵語中文", "简体中文", "简体粤语中文"])
-        let model = AppModel()
+        let suite = "opening-check-" + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = AppModel(openingDefaults: defaults)
+        precondition(model.showingOpening && !model.workspaceLoaded && model.disks.isEmpty && model.job == nil)
+        model.leaveOpening()
+        precondition(!model.showingOpening && model.workspaceLoaded)
+        precondition(!AppModel(openingDefaults: defaults).showingOpening)
+        let workspace = RecoveryWorkspace(model: model)
+        let first = model.disks[0]
+        var second = first
+        second.device = "demo-b"; second.partitionUUIDs = ["SECOND"]
+        workspace.updateDisks([first, second])
+        model.chooseDisk(first)
+        model.state = RecoveryState(phase: .scanning, message: "fixture", offset: 2048)
+        model.search = "old"
+        model.chooseDisk(second)
+        let other = workspace.current
+        precondition(other !== model && other.selectedDiskID == second.id && !other.busy)
+        other.state = RecoveryState(phase: .paused, message: "fixture", offset: 512)
+        other.chooseDisk(first)
+        precondition(workspace.current === model && model.busy && model.state?.offset == 2048 && model.search == "old")
+        model.replayOpening(); model.leaveOpening()
+        precondition(model.state?.offset == 2048 && other.state?.phase == .paused)
+        model.state = nil; model.search = ""
         precondition(model.demoMode, "Run with --demo to isolate from real recovery jobs")
         let date = Date(timeIntervalSince1970: 1_000_000)
         let items = (0..<5).map { RecoveredMedia(url: URL(fileURLWithPath: "/tmp/DEMO/f\($0).jpg"), size: 1000, modified: date, kind: .photo, isThumbnail: $0 == 4, isBroken: false) }

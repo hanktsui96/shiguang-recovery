@@ -93,12 +93,18 @@ print("PASS: delegated read-only descriptor works after path access revoked; wri
 large = RUN / "pause-resume.img"
 shutil.copyfile(FIXTURES / "fixture.img", large)
 with large.open("r+b") as stream:
-    # 4 GiB can finish before the first pause tick on a cached/sparse APFS
-    # image; a larger sparse extent gives cancellation a deterministic window.
-    stream.truncate(32 * 1024**3)
+    # Allow time for the second worker's disk checks, a nonzero speed sample,
+    # and the first worker's pause tick even on a fast cached APFS volume.
+    stream.truncate(128 * 1024**3)
     stream.seek(24 * 1024**3)
     stream.write((FIXTURES / "sample.mp4").read_bytes())
 config = prepare(large)
+other_image = RUN / "parallel-source.img"
+shutil.copyfile(FIXTURES / "fixture.img", other_image)
+with other_image.open("r+b") as stream:
+    stream.truncate(12 * 1024**3)
+other_config = prepare(other_image)
+same_source_config = prepare(large)
 process = execute(config)
 deadline = time.monotonic() + 20
 while time.monotonic() < deadline and state(config).get("phase") != "scanning":
@@ -109,6 +115,15 @@ duplicate = execute(config)
 duplicate_code, _, duplicate_error = wait_for(duplicate)
 assert duplicate_code != 0 and "已在執行" in duplicate_error, duplicate_error
 assert state(config)["phase"] == "scanning", "Duplicate launch corrupted active state"
+conflict = execute(same_source_config)
+conflict_code, _, conflict_error = wait_for(conflict)
+assert conflict_code != 0 and "另一項工作" in conflict_error, conflict_error
+parallel = execute(other_config)
+deadline = time.monotonic() + 15
+while time.monotonic() < deadline and state(other_config).get("phase") != "scanning":
+    assert parallel.poll() is None, (parallel.communicate(), state(other_config))
+    time.sleep(0.02)
+assert state(config)["phase"] == state(other_config)["phase"] == "scanning"
 deadline = time.monotonic() + 15
 while time.monotonic() < deadline and state(config).get("bytesPerSecond", 0) <= 0:
     assert process.poll() is None, (process.communicate(), state(config))
@@ -120,6 +135,11 @@ print("PASS: live worker reports finite positive scan throughput", flush=True)
 code, out, err = wait_for(process)
 assert code == 0 and state(config)["phase"] == "paused", (code, err, state(config))
 assert (config.parent / "photorec.ses").exists()
+parallel_code, _, parallel_error = wait_for(parallel, timeout=90)
+assert parallel_code == 0 and state(other_config)["phase"] == "completed", parallel_error
+matching(other_config)
+assert not (other_config.parent / "暫停請求").exists()
+print("PASS: two simultaneous source images, shared destination, independent output and pause, same source rejected across job IDs", flush=True)
 print("PASS: duplicate-job lock, graceful pause, persisted PhotoRec session", flush=True)
 (config.parent / "暫停請求").unlink()
 code, out, err = wait_for(execute(config, resume=True), timeout=90)

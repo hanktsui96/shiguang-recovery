@@ -12,6 +12,7 @@ final class RecoveryWorker {
     let engine: Process = Process()
     var mountedVolumes: [DiskVolume] = []
     var lockFD: Int32 = -1
+    var storageLease: ScanStorage?
     var hasLock = false
     var assertionID: IOPMAssertionID = 0
     var speedMeter = ScanSpeedMeter()
@@ -79,6 +80,10 @@ final class RecoveryWorker {
         guard lockFD >= 0, flock(lockFD, LOCK_EX | LOCK_NB) == 0 else { throw RecoveryError("這個恢復工作已在執行，不能重複啟動。") }
         hasLock = true
         _ = fchown(lockFD, uid_t(config.ownerUID), ownerGID)
+        let checkedSource = sourceDisk.map { RecoverySource(disk: $0) } ?? config.source
+        let storage = try ScanStorage.plan(source: checkedSource, destination: config.jobURL, elevated: geteuid() == 0)
+        if geteuid() != 0 { try ScanStorage.prepare(storage, owner: config.ownerUID) }
+        storageLease = try ScanStorage(storage, owner: config.ownerUID)
         let sourcePath: String
         if let live = sourceDisk {
             guard geteuid() == 0 else { throw RecoveryError("實體硬碟掃描需要 macOS 管理員授權。請在程式中按開始掃描。") }
@@ -103,7 +108,9 @@ final class RecoveryWorker {
         try dropPrivileges()
         // All output access is now under the original user, including preflight.
         try JobFiles.validateForWorker(config, configURL: config.configURL)
-        let checkedSource = sourceDisk.map { RecoverySource(disk: $0) } ?? config.source
+        guard try DiskInventory.physicalDevices(for: config.jobURL) == storage.output else {
+            throw RecoveryError("儲存磁碟的身分已改變，請重新選擇。")
+        }
         try DiskInventory.validateDestination(config.jobURL, source: checkedSource)
         guard !resume || config.canResume else { throw RecoveryError("找不到可延續的進度檔。請建立新的掃描。") }
         if !resume && config.canResume { throw RecoveryError("此工作已有進度，請使用繼續掃描。") }
@@ -306,7 +313,7 @@ final class RecoveryWorker {
     }
 
     func fail(_ error: Error) {
-        guard hasLock else { return }
+        guard hasLock, storageLease != nil else { return }
         if engine.isRunning { _ = kill(engine.processIdentifier, SIGINT); engine.waitUntilExit() }
         // Any failure after unmount still restores only a read-only mount.
         try? dropPrivileges()

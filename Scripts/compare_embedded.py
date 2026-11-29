@@ -281,15 +281,15 @@ def main():
     phase = json.loads((job / '掃描狀態.json').read_text()).get('phase')
     if phase in ('preparing', 'authorizing', 'scanning', 'pausing'):
         raise RuntimeError('請先暫停掃描。')
-    roots = base.resolve_roots(config)
-    helper = Path(args.helper) if args.helper else Path(__file__).resolve().parent.parent / 'MacOS/ExtentMap'
-    comparator = EmbeddedComparator(job, roots, helper, config)
-    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-        signal.signal(sig, lambda *_: setattr(comparator, 'stop_requested', True))
-    if args.extend_existing:
-        comparator.run_extension()
-    else:
-        comparator.run()
+    with base.comparison_roots(config, job) as roots:
+        helper = Path(args.helper) if args.helper else Path(__file__).resolve().parent.parent / 'MacOS/ExtentMap'
+        comparator = EmbeddedComparator(job, roots, helper, config)
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, lambda *_: setattr(comparator, 'stop_requested', True))
+        if args.extend_existing:
+            comparator.run_extension()
+        else:
+            comparator.run()
 
 if __name__ == '__main__':
     try:

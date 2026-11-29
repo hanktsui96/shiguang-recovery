@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Read-only source inventory + exact-content filtering. Never labels a file deleted."""
 import argparse
+from contextlib import contextmanager, ExitStack
 import fcntl
 import hashlib
 import json
@@ -34,7 +35,7 @@ def disk_plist(*args):
     return plistlib.loads(p.stdout)
 
 
-def resolve_roots(config):
+def resolve_disk(config):
     expected = config['source'].get('disk')
     if not expected:
         raise RuntimeError('磁盘映像没有可直接比对的来源目录。')
@@ -46,6 +47,38 @@ def resolve_roots(config):
     info = disk_plist('info', '-plist', disk['DeviceIdentifier'])
     if info.get('Internal') is not False or info.get('MediaName') != expected['mediaName']:
         raise RuntimeError('来源不是原来的外接硬盘。')
+    return disk
+
+
+@contextmanager
+def comparison_roots(config, job):
+    """Share the worker's disk locks before mounting or opening any files."""
+    disk = resolve_disk(config)
+    root = next(path for path in (job, *job.parents) if path.is_mount())
+    info = disk_plist('info', '-plist', str(root))
+    stores = info.get('APFSPhysicalStores', [])
+    outputs = {disk_plist('info', '-plist', s['APFSPhysicalStore'])['ParentWholeDisk'] for s in stores}
+    if not outputs:
+        outputs = {info['ParentWholeDisk']}
+    if disk['DeviceIdentifier'] in outputs:
+        raise RuntimeError('請把恢復結果儲存到另一顆實體磁碟。')
+    directory = Path.home() / 'Library/Application Support/ShiguangRecovery/Locks'
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with ExitStack() as locks:
+        for device in sorted(outputs | {disk['DeviceIdentifier']}):
+            fd = os.open(directory / ('store-' + device), os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+            locks.callback(os.close, fd)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise RuntimeError('另一項工作正在掃描這顆磁碟。') from exc
+        if resolve_disk(config)['DeviceIdentifier'] != disk['DeviceIdentifier']:
+            raise RuntimeError('來源磁碟的身分已改變。')
+        yield resolve_roots(config, disk)
+
+
+def resolve_roots(config, disk=None):
+    disk = disk or resolve_disk(config)
     parts = disk.get('Partitions', [])
     part_ids = {p['DeviceIdentifier'] for p in parts}
     volumes = [p['DeviceIdentifier'] for p in parts if p.get('Content') not in ('EFI', 'Apple_APFS')]
@@ -341,11 +374,11 @@ def main():
     phase = json.loads((job / '掃描狀態.json').read_text()).get('phase')
     if phase in ('preparing', 'authorizing', 'scanning', 'pausing'):
         raise RuntimeError('请先暂停扫描。')
-    roots = resolve_roots(config)
-    comparator = Comparator(job, roots)
-    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-        signal.signal(sig, lambda *_: setattr(comparator, 'stop_requested', True))
-    comparator.run()
+    with comparison_roots(config, job) as roots:
+        comparator = Comparator(job, roots)
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, lambda *_: setattr(comparator, 'stop_requested', True))
+        comparator.run()
 
 
 if __name__ == '__main__':

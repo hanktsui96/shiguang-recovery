@@ -17,6 +17,10 @@ enum AppSection: String, CaseIterable, Identifiable {
 
 @MainActor
 final class AppModel: ObservableObject {
+    @Published private(set) var showingOpening: Bool
+    weak var workspace: RecoveryWorkspace?
+    private let openingDefaults: UserDefaults
+    private(set) var workspaceLoaded = false
     @Published var section: AppSection = .scan
     @Published var disks: [RecoveryDisk] = []
     @Published var selectedDiskID: String?
@@ -78,6 +82,8 @@ final class AppModel: ObservableObject {
     private var lastComparisonStamp: ComparisonFiles.Stamp?
     private var videoCatalogTask: Task<Void, Never>?
     private var lastVideoCatalogSignature: String?
+    private var loadingSavedCatalogs = false
+    private var savedCatalogJob: String?
 
     private func libraryChanged() { libraryRevision &+= 1; scheduleResults() }
     private func scheduleResults(debounce: Bool = false) {
@@ -145,10 +151,31 @@ final class AppModel: ObservableObject {
     }
     func selectYear(_ value: Int?) { clearYearFilter(); selectedYear = value; limit = 120 }
     var canResume: Bool { job?.canResume == true && !busy && state?.phase != .completed }
-    var canStart: Bool { !demoMode && !busy && !comparisonRunning && source != nil && (photos || videos) }
+    var canStart: Bool { !demoMode && job == nil && !busy && !comparisonRunning && source != nil && (photos || videos) }
     var destinationLabel: String { destination.lastPathComponent }
 
-    init() {
+    init(openingDefaults: UserDefaults = .standard, emptyWorkspace: Bool = false) {
+        self.openingDefaults = openingDefaults
+        showingOpening = !emptyWorkspace && !openingDefaults.bool(forKey: "didFinishSummerOpening")
+        if emptyWorkspace { workspaceLoaded = true }
+        else if !showingOpening { loadWorkspace() }
+    }
+
+    func replayOpening() {
+        previewItem = nil
+        openingDefaults.removeObject(forKey: "didFinishSummerOpening")
+        showingOpening = true
+    }
+
+    func leaveOpening() {
+        openingDefaults.set(true, forKey: "didFinishSummerOpening")
+        showingOpening = false
+        loadWorkspace()
+    }
+
+    private func loadWorkspace() {
+        guard !workspaceLoaded else { return }
+        workspaceLoaded = true
         if demoMode {
             let demo = RecoveryDisk(device: "demo", mediaName: "DEMO", size: 2_000_000_000_000, blockSize: 512, partitionUUIDs: ["DEMO"], volumes: [DiskVolume(device: "demo", name: "家庭相簿 · DEMO", mountPoint: nil, encrypted: false, filesystem: "APFS")], spansMultipleDisks: false)
             disks = [demo]; selectedDiskID = demo.id
@@ -163,7 +190,8 @@ final class AppModel: ObservableObject {
             destination = URL(fileURLWithPath: saved, isDirectory: true)
         }
         loadRecentJobs()
-        if let running = recentJobs.first(where: { JobFiles.isRunning($0.jobURL) }) ?? recentJobs.first { selectJob(running) }
+        if let running = recentJobs.first(where: { JobFiles.isRunning($0.jobURL) }) ?? recentJobs.first { loadJob(running) }
+        workspace?.restoreRunning()
         refreshDisks()
     }
 
@@ -173,24 +201,27 @@ final class AppModel: ObservableObject {
         Task {
             do {
                 let found = try await Task.detached(priority: .userInitiated) { try DiskInventory.externalDisks() }.value
-                disks = found
-                if selectedDiskID == nil || !found.contains(where: { $0.id == selectedDiskID }) {
-                    selectedDiskID = nil
-                }
+                if let workspace { workspace.updateDisks(found) }
+                else { disks = found }
             } catch { self.error = error.localizedDescription }
             refreshing = false
         }
     }
 
     func chooseDisk(_ disk: RecoveryDisk) {
-        guard !busy else { return }
-        selectedDiskID = disk.id
-        imageSource = nil
-        UserDefaults.standard.set(disk.id, forKey: "preferredSourceID")
+        let choice = RecoverySource(disk: disk)
+        if let workspace { workspace.choose(choice) }
+        else { setDraftSource(choice) }
+    }
+
+    func setDraftSource(_ choice: RecoverySource) {
+        guard !busy, job == nil else { return }
+        selectedDiskID = choice.disk?.id
+        imageSource = choice.isDevice ? nil : choice
+        if let id = selectedDiskID { UserDefaults.standard.set(id, forKey: "preferredSourceID") }
     }
 
     func chooseImage() {
-        guard !busy else { return }
         let panel = NSOpenPanel()
         panel.title = t("image")
         panel.canChooseDirectories = false
@@ -200,8 +231,8 @@ final class AppModel: ObservableObject {
             do {
                 let image = try RecoverySource.image(url)
                 _ = try image.checkedImageURL()
-                imageSource = image
-                selectedDiskID = nil
+                if let workspace { workspace.choose(image) }
+                else { setDraftSource(image) }
             } catch { self.error = error.localizedDescription }
         }
     }
@@ -254,23 +285,34 @@ final class AppModel: ObservableObject {
                 let stopped = await Task.detached { ComparisonFiles.waitUntilStopped(job.jobURL) }.value
                 preparing = false
                 comparisonRunning = !stopped
-                if stopped { resumeReady(job) }
+                if stopped { launch(job, resume: true) }
                 else { error = t("stop_compare") + ": " + t("pending") }
             }
             return
         }
-        resumeReady(job)
-    }
-
-    private func resumeReady(_ job: RecoveryConfig) {
-        do {
-            let pause = job.jobURL.appendingPathComponent("暫停請求")
-            if FileManager.default.fileExists(atPath: pause.path) { try FileManager.default.removeItem(at: pause) }
-            launch(job, resume: true)
-        } catch { self.error = error.localizedDescription }
+        launch(job, resume: true)
     }
 
     private func launch(_ config: RecoveryConfig, resume: Bool) {
+        preparing = true
+        Task {
+            do {
+                let (outputLease, bootstrap) = try await Task.detached(priority: .userInitiated) {
+                    let lease = try ScanStorage.outputLease(for: config.jobURL, owner: config.ownerUID)
+                    let path = config.source.isDevice ? try JobFiles.launchConfig(config) : nil
+                    return (lease, path)
+                }.value
+                if resume {
+                    let flag = config.jobURL.appendingPathComponent("暫停請求")
+                    if FileManager.default.fileExists(atPath: flag.path) { try FileManager.default.removeItem(at: flag) }
+                }
+                startWorker(config, resume: resume, outputLease: outputLease, bootstrap: bootstrap)
+            } catch { self.error = error.localizedDescription }
+            preparing = false
+        }
+    }
+
+    private func startWorker(_ config: RecoveryConfig, resume: Bool, outputLease: ScanStorage, bootstrap: URL?) {
         let fallback = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent().appendingPathComponent("RecoveryWorker")
         let worker = Bundle.main.url(forAuxiliaryExecutable: "RecoveryWorker") ?? fallback
         let diagnostic = "bundle=\(Bundle.main.bundleURL.path)\nexecutable=\(Bundle.main.executableURL?.path ?? "nil")\nworker=\(worker.path)\nsourceDevice=\(config.source.isDevice)\nresume=\(resume)\n"
@@ -280,10 +322,7 @@ final class AppModel: ObservableObject {
             return
         }
         launchingSince = Date()
-        if config.source.isDevice {
-            let bootstrap: URL
-            do { bootstrap = try JobFiles.launchConfig(config) }
-            catch { failLaunch(config, error.localizedDescription); return }
+        if let bootstrap {
             authorizing = true
             state?.phase = .authorizing
             state?.message = "macOS 將要求管理員授權，以唯讀方式讀取來源硬碟。密碼只會交給系統。"
@@ -298,6 +337,7 @@ final class AppModel: ObservableObject {
             let literal = command.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
             let script = "with timeout of 864000 seconds\ndo shell script \"\(literal)\" with administrator privileges with prompt \"拾光恢復需要唯讀掃描你選擇的外接硬碟，結果會儲存到另一顆磁碟。\"\nend timeout"
             Task {
+                defer { withExtendedLifetime(outputLease) {} }
                 do {
                     let result = try await Task.detached { try Commands.run("/usr/bin/osascript", ["-e", script]) }.value
                     authorizing = false
@@ -307,7 +347,9 @@ final class AppModel: ObservableObject {
                         try? handle.write(contentsOf: Data(reply.utf8))
                         try? handle.close()
                     }
-                    if let final = try? JobFiles.read(RecoveryState.self, from: config.stateURL), final.pid > 0, !final.phase.active {
+                    if result.status != 0, JobFiles.isRunning(config.jobURL) { poll(); return }
+                    if let final = try? JobFiles.read(RecoveryState.self, from: config.stateURL), final.pid > 0, !final.phase.active,
+                       result.status == 0 || final.phase == .failed {
                         state = final
                         refreshIndex(force: true)
                     } else if result.status != 0 {
@@ -332,9 +374,19 @@ final class AppModel: ObservableObject {
             process.executableURL = worker
             process.arguments = ["--config", config.configURL.path] + (resume ? ["--resume"] : [])
             process.standardOutput = FileHandle.nullDevice
-            process.standardError = FileHandle.nullDevice
+            let errors = Pipe()
+            process.standardError = errors
             process.standardInput = FileHandle.nullDevice
-            process.terminationHandler = { [weak self] _ in Task { @MainActor in self?.poll(forceIndex: true) } }
+            process.terminationHandler = { [weak self] child in
+                let message = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                Task { @MainActor in
+                    defer { withExtendedLifetime(outputLease) {} }
+                    if child.terminationStatus != 0, !JobFiles.isRunning(config.jobURL),
+                       let final = try? JobFiles.read(RecoveryState.self, from: config.stateURL), final.phase != .failed {
+                        self?.failLaunch(config, message.trimmingCharacters(in: .whitespacesAndNewlines))
+                    } else { self?.poll(forceIndex: true) }
+                }
+            }
             launcher = process
             state?.phase = .preparing
             state?.message = "正在開啟原始磁碟映像。"
@@ -363,9 +415,9 @@ final class AppModel: ObservableObject {
         } catch { self.error = error.localizedDescription }
     }
 
-    func poll(forceIndex: Bool = false) {
+    func poll(forceIndex: Bool = false, background: Bool = false) {
         guard !demoMode, !polling, let job else { return }
-        pollComparison()
+        if !background || comparisonRunning { pollComparison() }
         polling = true
         Task {
             let (loaded, running) = await Task.detached(priority: .utility) {
@@ -385,6 +437,7 @@ final class AppModel: ObservableObject {
             }
             let wasActive = state?.phase.active ?? false
             if state != fresh { state = fresh }
+            if background { return }
             if wasActive && !fresh.phase.active { refreshIndex(force: true) }
             let interval: Double = lastIndexedFound != fresh.found ? 6 : 30
             if forceIndex || (busy && Date().timeIntervalSince(lastIndexed) > interval) { refreshIndex(force: forceIndex) }
@@ -413,11 +466,16 @@ final class AppModel: ObservableObject {
     }
 
     func selectJob(_ config: RecoveryConfig) {
+        if let workspace { workspace.show(config) }
+        else { loadJob(config) }
+    }
+    func loadJob(_ config: RecoveryConfig, background: Bool = false) {
         if (busy || comparisonRunning) && job?.id != config.id { return }
         videoCatalogTask?.cancel(); videoCatalogTask = nil; videoCataloging = false; lastVideoCatalogSignature = nil
         job = config
         state = try? JobFiles.read(RecoveryState.self, from: config.stateURL)
         imageSource = config.source.disk == nil ? config.source : nil
+        photos = config.photos; videos = config.videos; keepBroken = config.keepBroken
         selectedDiskID = config.source.disk?.id
         destination = config.jobURL.deletingLastPathComponent().deletingLastPathComponent()
         section = .results
@@ -425,16 +483,36 @@ final class AppModel: ObservableObject {
         limit = 120
         launchingSince = nil
         comparison = nil
-        photoCatalog = PhotoCatalog.read(config.jobURL)
-        videoCatalog = VideoCatalog.read(config.jobURL)
+        photoCatalog = PhotoCatalog(); videoCatalog = VideoCatalog()
+        savedCatalogJob = nil; loadingSavedCatalogs = false
         clearYearFilter()
         lastCatalogSignature = nil
         lastComparisonRead = .distantPast
         lastComparisonStamp = nil
-        poll(forceIndex: true)
+        if !background { activateJob() }
+    }
+
+    func activateJob() {
+        guard !demoMode, let config = job else { return }
+        if savedCatalogJob != config.id {
+            savedCatalogJob = config.id
+            loadingSavedCatalogs = true
+            Task {
+                let catalogs = await Task.detached(priority: .utility) {
+                    (PhotoCatalog.read(config.jobURL), VideoCatalog.read(config.jobURL))
+                }.value
+                guard job?.id == config.id else { return }
+                photoCatalog = catalogs.0; videoCatalog = catalogs.1
+                loadingSavedCatalogs = false
+                refreshPhotoCatalog(); refreshVideoCatalog()
+            }
+        }
+        refreshIndex(force: true)
+        poll()
     }
 
     func newScan() {
+        if let workspace { workspace.newScan(); return }
         guard !busy && !comparisonRunning else { return }
         videoCatalogTask?.cancel(); videoCatalogTask = nil; videoCataloging = false; lastVideoCatalogSignature = nil
         job = nil
@@ -452,7 +530,7 @@ final class AppModel: ObservableObject {
     }
 
     func openExistingJob() {
-        guard !demoMode, !busy, !comparisonRunning else { return }
+        guard !demoMode else { return }
         let panel = NSOpenPanel()
         panel.title = t("open_job")
         panel.canChooseDirectories = true
@@ -470,11 +548,16 @@ final class AppModel: ObservableObject {
 
     func mountSourceReadOnly() {
         guard !busy, let expected = (job?.source.disk ?? selectedDisk) else { return }
+        let output = job?.jobURL ?? destination
         preparing = true
         Task {
             do {
                 let message = try await Task.detached {
                     let disk = try DiskInventory.resolve(expected)
+                    let plan = try ScanStorage.plan(source: RecoverySource(disk: disk), destination: output, comparing: true)
+                    try ScanStorage.prepare(plan, owner: getuid())
+                    let lease = try ScanStorage(plan, owner: getuid())
+                    defer { withExtendedLifetime(lease) {} }
                     var messages: [String] = []
                     for volume in disk.volumes {
                         let result = try Commands.run("/usr/sbin/diskutil", ["mount", "readOnly", "/dev/\(volume.device)"])
@@ -505,7 +588,8 @@ final class AppModel: ObservableObject {
             }.value
             if self.job?.id == id {
                 if let snapshot = result.1 { lastComparisonStamp = result.0; comparison = snapshot }
-                if comparisonRunning != result.2 { comparisonRunning = result.2 }
+                let running = result.2 || comparisonProcess?.isRunning == true
+                if comparisonRunning != running { comparisonRunning = running }
                 refreshPhotoCatalog()
                 refreshVideoCatalog()
             }
@@ -552,7 +636,7 @@ final class AppModel: ObservableObject {
         catch { self.error = error.localizedDescription }
     }
     func refreshPhotoCatalog() {
-        guard !demoMode, !cataloging, !busy, !comparisonRunning, comparison?.phase == "complete", let job else { return }
+        guard !demoMode, !loadingSavedCatalogs, !cataloging, !busy, !comparisonRunning, comparison?.phase == "complete", let job else { return }
         let signature = "\(job.id):\(mediaRevision):\(comparison?.updated ?? 0)"
         guard lastCatalogSignature != signature else { return }
         lastCatalogSignature = signature
@@ -569,7 +653,7 @@ final class AppModel: ObservableObject {
         }
     }
     func refreshVideoCatalog() {
-        guard !demoMode, !videoCataloging, [.all, .video].contains(mediaFilter), let job else { return }
+        guard !demoMode, !loadingSavedCatalogs, !videoCataloging, [.all, .video].contains(mediaFilter), let job else { return }
         let signature = "\(job.id):\(mediaRevision)"
         guard lastVideoCatalogSignature != signature else { return }
         lastVideoCatalogSignature = signature
@@ -591,6 +675,7 @@ final class AppModel: ObservableObject {
     }
 
     private func remember(_ config: RecoveryConfig) {
+        if let workspace { workspace.remember(config); return }
         recentJobs.removeAll { $0.id == config.id }
         recentJobs.insert(config, at: 0)
         recentJobs = Array(recentJobs.prefix(40))

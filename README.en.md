@@ -10,13 +10,15 @@ The progress bar shows MB/s over roughly the last five seconds. Built-in viewers
 
 Classification, date sorting and search run in the background. Search input is debounced; thumbnails use bounded concurrency and caching.
 
-Choose a source and a destination on another physical drive. The source is opened read only. Pause and wait for the paused state before disconnecting it. Resume is explicit, never automatic. PhotoRec carving can mix existing and deleted files and usually cannot restore original names or directories.
+Choose one or more sources, each with its own job and controls, and a destination on another physical drive. The source is opened read only. Pause and wait for the paused state before disconnecting it. Resume is explicit, never automatic. PhotoRec carving can mix existing and deleted files and usually cannot restore original names or directories.
 
 After pausing, compare the source's current media inventory. **Hide existing** first checks complete-file SHA-256, then checks complete recovered content against a corresponding data range within an existing file. The latter applies to read-only, unencrypted APFS on a single physical store; physical overlap, size and samples only identify candidates and never confirm a match. Pending and unreadable items remain visible. “No match” is not proof of deletion. Filtering does not delete recovered output. Encrypted sources and APFS containers spanning physical drives are not supported.
 
 Year filters preserve the selected photo/video category. Dates come from embedded media metadata; years prefer valid embedded date strings before UTC normalization. They are not deletion dates; device clocks may be wrong. Missing or invalid dates stay unknown and remain visible by default.
 
 30 language choices and optional Mars display styles. Some help text falls back to English.
+
+The playable opening visits an ordinary Guangzhou home in 2002. It uses a bundled floppy image and PhotoRec to recover a tutorial photo; the people, photos and scenes are fictional artwork. Sources can scan, pause and resume independently. Concurrent scanning and independent pause were verified with two test images; physical devices were checked only for interface switching.
 
 <details><summary><strong>Verify it yourself</strong></summary>
 

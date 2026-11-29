@@ -45,6 +45,27 @@ import Darwin
         precondition(state.scanSpeedLabel(at: state.updatedAt.addingTimeInterval(6)) == "— MB/s")
         state.phase = .paused
         precondition(state.scanSpeedLabel() == "— MB/s")
+        let location = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        let storage = try DiskInventory.physicalDevices(for: location)
+        let mounted = try DiskInventory.mountedPhysicalDevices(containing: location)
+        precondition(storage == mounted && !storage.isEmpty)
+        let key = "test-" + UUID().uuidString
+        let shared = ScanStorage.Plan(modes: [key: LOCK_SH], output: [])
+        let exclusive = ScanStorage.Plan(modes: [key: LOCK_EX], output: [])
+        try ScanStorage.prepare(shared, owner: getuid())
+        let directory = try ScanStorage.directory(owner: getuid())
+        defer { try? FileManager.default.removeItem(at: directory.appendingPathComponent(key)) }
+        do {
+            let first = try ScanStorage(shared, owner: getuid()), second = try ScanStorage(shared, owner: getuid())
+            defer { withExtendedLifetime((first, second)) {} }
+            do { _ = try ScanStorage(exclusive, owner: getuid()); fatalError("Active output accepted as a raw source") }
+            catch is RecoveryError {}
+        }
+        let sourceLease = try ScanStorage(exclusive, owner: getuid())
+        defer { withExtendedLifetime(sourceLease) {} }
+        do { _ = try ScanStorage(shared, owner: getuid()); fatalError("Active source accepted as output") }
+        catch is RecoveryError {}
+        print("PASS: physical topology, shared output, exclusive source and cross-job source/output conflicts")
         print("PASS: recent scan throughput, resume baseline, stalled/backward/pass reset, paused and stale speed labels")
         print("PASS: read-only carving command and shell argument quoting; no physical drive needed")
     }

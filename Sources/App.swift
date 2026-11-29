@@ -4,34 +4,56 @@ import QuickLookThumbnailing
 import Combine
 import AVKit
 
-private let xpBlue = Color(red: 0.04, green: 0.25, blue: 0.77)
-private let xpInk = Color(red: 0.10, green: 0.14, blue: 0.20)
-private let xpCream = Color(red: 0.93, green: 0.92, blue: 0.87)
+let xpBlue = Color(red: 0.04, green: 0.25, blue: 0.77)
+let xpInk = Color(red: 0.10, green: 0.14, blue: 0.20)
+let xpCream = Color(red: 0.93, green: 0.92, blue: 0.87)
 private let xpEdge = Color(red: 0.48, green: 0.53, blue: 0.61)
-private let xpGreen = Color(red: 0.20, green: 0.49, blue: 0.23)
-private let xpGold = Color(red: 0.93, green: 0.65, blue: 0.20)
+let xpGreen = Color(red: 0.20, green: 0.49, blue: 0.23)
+let xpGold = Color(red: 0.93, green: 0.65, blue: 0.20)
 
 @main
 struct ShiguangRecoveryApp: App {
-    @StateObject private var model = AppModel()
+    @StateObject private var workspace = RecoveryWorkspace()
     var body: some Scene {
-        WindowGroup("拾光恢復") {
-            RootView().environmentObject(model).preferredColorScheme(.light).ignoresSafeArea(.container, edges: .top)
-                .frame(minWidth: 1000, minHeight: 690)
+        WindowGroup {
+            RecoveryWindow(model: workspace.current).environmentObject(workspace)
         }
         .defaultSize(width: 1180, height: 810)
         .windowStyle(.hiddenTitleBar)
-        .commands {
-            CommandGroup(replacing: .newItem) {
-                Button(model.t("new_scan")) { model.newScan() }.keyboardShortcut("n").disabled(model.busy || model.comparisonRunning)
-                Button(model.t("open_job")) { model.openExistingJob() }.keyboardShortcut("o").disabled(model.busy || model.comparisonRunning)
+        .commands { RecoveryCommands(model: workspace.current) }
+    }
+}
+
+private struct RecoveryWindow: View {
+    @ObservedObject var model: AppModel
+    var body: some View {
+        Group {
+            if model.showingOpening {
+                OpeningView(language: model.language, finish: model.leaveOpening)
+            } else {
+                RootView()
             }
-            CommandGroup(after: .help) {
-                Button(model.t("help_menu")) {
-                    if let url = Bundle.main.url(forResource: "使用說明", withExtension: "txt") { NSWorkspace.shared.open(url) }
-                }
-                Button(model.t("permissions")) { openPermissions() }
+        }
+        .environmentObject(model)
+        .background(WindowSetup(title: model.showingOpening ? model.t("summer_album") : "拾光恢復"))
+        .preferredColorScheme(.light).ignoresSafeArea(.container, edges: .top)
+        .frame(minWidth: 1000, minHeight: 690)
+    }
+}
+
+private struct RecoveryCommands: SwiftUI.Commands {
+    @ObservedObject var model: AppModel
+    var body: some SwiftUI.Commands {
+        CommandGroup(replacing: .newItem) {
+            Button(model.t("new_scan"), action: model.newScan).keyboardShortcut("n").disabled(model.showingOpening)
+            Button(model.t("open_job"), action: model.openExistingJob).keyboardShortcut("o").disabled(model.showingOpening)
+        }
+        CommandGroup(after: .help) {
+            Button(model.t("summer_replay"), action: model.replayOpening).disabled(model.showingOpening)
+            Button(model.t("help_menu")) {
+                if let url = Bundle.main.url(forResource: "使用說明", withExtension: "txt") { NSWorkspace.shared.open(url) }
             }
+            Button(model.t("permissions")) { openPermissions() }
         }
     }
 }
@@ -41,6 +63,7 @@ private func openPermissions() {
 }
 
 private struct WindowSetup: NSViewRepresentable {
+    let title: String
     func makeNSView(context: Context) -> NSView {
         let view = NSView()
         DispatchQueue.main.async { configure(view.window) }
@@ -49,6 +72,7 @@ private struct WindowSetup: NSViewRepresentable {
     func updateNSView(_ view: NSView, context: Context) { DispatchQueue.main.async { configure(view.window) } }
     private func configure(_ window: NSWindow?) {
         guard let window else { return }
+        window.title = title
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.isMovableByWindowBackground = true
@@ -59,7 +83,7 @@ private struct WindowSetup: NSViewRepresentable {
     }
 }
 
-private struct XPButtonStyle: ButtonStyle {
+struct XPButtonStyle: ButtonStyle {
     var selected = false
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
@@ -84,6 +108,7 @@ private struct ToolButton: View {
 }
 
 private struct RootView: View {
+    @EnvironmentObject var workspace: RecoveryWorkspace
     @EnvironmentObject var model: AppModel
     private let timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
     var body: some View {
@@ -108,9 +133,8 @@ private struct RootView: View {
         .foregroundStyle(xpInk).tint(xpBlue)
         .background(xpCream)
         .overlay(Rectangle().stroke(xpBlue, lineWidth: 2))
-        .background(WindowSetup())
         .environment(\.layoutDirection, model.language.isRTL ? .rightToLeft : .leftToRight)
-        .onReceive(timer) { _ in model.poll() }
+        .onReceive(timer) { _ in workspace.poll() }
         .sheet(item: $model.previewItem) { item in
             MediaPreview(item: item).environmentObject(model)
         }
@@ -141,7 +165,7 @@ private struct TitleBar: View {
     }
 }
 
-private struct DriveLogo: View {
+struct DriveLogo: View {
     var body: some View {
         ZStack {
             RoundedRectangle(cornerRadius: 4).fill(LinearGradient(colors: [Color(red: 1, green: 0.90, blue: 0.36), xpGold], startPoint: .topLeading, endPoint: .bottomTrailing)).rotationEffect(.degrees(-8))
@@ -156,9 +180,9 @@ private struct MenuBar: View {
     var body: some View {
         HStack(spacing: 18) {
             Menu(model.t("file_menu")) {
-                Button(model.t("new_scan"), action: model.newScan).disabled(model.busy || model.comparisonRunning)
-                Button(model.t("open_job"), action: model.openExistingJob).disabled(model.busy || model.comparisonRunning)
-                Button(model.t("image"), action: model.chooseImage).disabled(model.busy || model.comparisonRunning)
+                Button(model.t("new_scan"), action: model.newScan)
+                Button(model.t("open_job"), action: model.openExistingJob)
+                Button(model.t("image"), action: model.chooseImage)
                 Divider()
                 Button(model.t("quit")) { NSApp.terminate(nil) }
             }
@@ -174,6 +198,7 @@ private struct MenuBar: View {
                 Button(model.t("log"), action: model.openLog).disabled(model.job == nil || model.demoMode)
             }
             Menu(model.t("help_menu")) {
+                Button(model.t("summer_replay"), action: model.replayOpening)
                 Button(model.t("permissions"), action: openPermissions)
                 Button("GitHub") { NSWorkspace.shared.open(URL(string: "https://github.com/hanktsui96/shiguang-recovery")!) }
             }
@@ -190,8 +215,8 @@ private struct Toolbar: View {
     @EnvironmentObject var model: AppModel
     var body: some View {
         HStack(spacing: 7) {
-            ToolButton(icon: "externaldrive.fill", title: model.t("new_scan"), tint: xpGold) { model.newScan() }.disabled(model.busy || model.comparisonRunning)
-            ToolButton(icon: "folder.badge.plus", title: model.t("open_job"), tint: xpGold) { model.openExistingJob() }.disabled(model.busy || model.comparisonRunning)
+            ToolButton(icon: "externaldrive.fill", title: model.t("new_scan"), tint: xpGold) { model.newScan() }
+            ToolButton(icon: "folder.badge.plus", title: model.t("open_job"), tint: xpGold) { model.openExistingJob() }
             Divider().frame(height: 30).padding(.horizontal, 3)
             if model.state?.phase == .scanning || model.state?.phase == .preparing {
                 ToolButton(icon: "pause.fill", title: model.t("tip_pause")) { model.pause() }
@@ -304,48 +329,67 @@ private struct ScanView: View {
     var body: some View {
         VStack(spacing: 0) {
             if model.job != nil { ProgressStrip() }
-            HStack(spacing: 20) {
+            ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
                     sourceBox
                     destinationBox
                     HStack(spacing: 22) {
                         Toggle(isOn: $model.photos) { Label(model.t("photo"), systemImage: "photo.fill") }
                         Toggle(isOn: $model.videos) { Label(model.t("video"), systemImage: "film.fill") }
+                        Toggle(isOn: $model.keepBroken) { Image(systemName: "puzzlepiece.extension") }
+                            .help(model.t("tip_broken")).accessibilityLabel(model.t("keep_broken"))
                     }.toggleStyle(.checkbox).disabled(model.busy || model.job != nil)
                     HStack {
-                        Toggle(isOn: $model.keepBroken) { Image(systemName: "puzzlepiece.extension") }.toggleStyle(.checkbox).help(model.t("tip_broken")).accessibilityLabel(model.t("keep_broken"))
                         Spacer()
-                        Button { if model.canResume { model.resume() } else { model.start() } } label: {
-                            Label(model.t(model.canResume ? "resume" : "start"), systemImage: "play.fill").font(.custom(model.language.fontName, size: 16)).foregroundStyle(xpGreen).padding(.horizontal, 14)
-                        }.buttonStyle(XPButtonStyle()).disabled(model.demoMode || (model.canResume ? model.busy : !model.canStart)).help(model.t(model.canResume ? "tip_resume" : "tip_start"))
+                        if model.state?.phase == .scanning || model.state?.phase == .preparing {
+                            Button(action: model.pause) { Label(model.t("pause"), systemImage: "pause.fill") }.buttonStyle(XPButtonStyle())
+                        } else if model.job != nil && !model.canResume && !model.busy && model.state?.phase != .completed {
+                            Button(action: model.retry) { Label(model.t("retry"), systemImage: "arrow.clockwise") }
+                                .buttonStyle(XPButtonStyle()).disabled(model.demoMode)
+                        } else {
+                            Button { if model.canResume { model.resume() } else { model.start() } } label: {
+                                Label(model.t(model.canResume ? "resume" : "start"), systemImage: "play.fill").foregroundStyle(xpGreen)
+                            }.buttonStyle(XPButtonStyle()).disabled(model.demoMode || (!model.canResume && !model.canStart))
+                        }
                     }
-                }.frame(maxWidth: .infinity)
-                HomePicture().frame(width: 250).overlay(Rectangle().stroke(.white, lineWidth: 7)).overlay(Rectangle().stroke(xpEdge.opacity(0.5))).shadow(color: .black.opacity(0.15), radius: 0, x: 3, y: 3)
-            }.padding(28).frame(maxHeight: 410)
-            Spacer(minLength: 10)
+                }.padding(24).frame(maxWidth: .infinity, alignment: .leading)
+            }
         }
     }
+
     private var sourceBox: some View {
         VStack(alignment: .leading, spacing: 9) {
-            Text(model.t("source")).foregroundStyle(xpBlue)
+            HStack {
+                Text(model.t("source")).foregroundStyle(xpBlue)
+                Spacer()
+                Button(action: model.chooseImage) { Image(systemName: "doc.badge.plus") }
+                    .buttonStyle(.plain).help(model.t("tip_image")).accessibilityLabel(model.t("image"))
+            }
             if model.disks.isEmpty && model.imageSource == nil {
-                Button { model.refreshDisks() } label: { Label(model.t("no_drives"), systemImage: "externaldrive") }.buttonStyle(XPButtonStyle()).disabled(model.refreshing)
+                Button(action: model.refreshDisks) { Label(model.t("no_drives"), systemImage: "externaldrive") }
+                    .buttonStyle(XPButtonStyle()).disabled(model.refreshing)
             }
-            ForEach(model.disks) { disk in
-                Button { model.chooseDisk(disk) } label: {
-                    HStack(spacing: 12) {
-                        Image(systemName: "externaldrive.fill").font(.system(size: 30)).foregroundStyle(xpGold)
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text(disk.name).lineLimit(1)
-                            Text(formattedBytes(disk.size)).font(.system(size: 12, design: .monospaced)).foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Image(systemName: model.selectedDiskID == disk.id ? "checkmark.circle.fill" : "circle").foregroundStyle(xpBlue)
-                    }.padding(4)
-                }.buttonStyle(XPButtonStyle(selected: model.selectedDiskID == disk.id)).disabled(model.busy || model.job != nil).help(model.t("tip_source"))
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 205), spacing: 10)], alignment: .leading, spacing: 9) {
+                ForEach(model.disks, id: \.device) { disk in
+                    let selected = model.selectedDiskID == disk.id
+                    Button { model.chooseDisk(disk) } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "externaldrive.fill").font(.system(size: 25)).foregroundStyle(xpGold)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(disk.name).lineLimit(1).truncationMode(.middle)
+                                if let session = model.workspace?.session(for: RecoverySource(disk: disk)), session.job != nil {
+                                    DiskStatus(session: session)
+                                } else {
+                                    Text(formattedBytes(disk.size)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                                }
+                            }
+                            Spacer(minLength: 2)
+                            Image(systemName: selected ? "checkmark.circle.fill" : "circle").foregroundStyle(xpBlue)
+                        }.frame(maxWidth: .infinity, minHeight: 40, alignment: .leading).contentShape(Rectangle())
+                    }.buttonStyle(XPButtonStyle(selected: selected)).help(disk.name).accessibilityLabel(disk.name)
+                }
             }
-            if let image = model.imageSource { Label(image.name, systemImage: "doc.zipper").lineLimit(1) }
-            Button { model.chooseImage() } label: { Image(systemName: "doc.badge.plus") }.buttonStyle(.plain).foregroundStyle(xpBlue).help(model.t("tip_image")).accessibilityLabel(model.t("image")).disabled(model.busy || model.job != nil)
+            if let source = model.imageSource { Label(source.name, systemImage: "doc.zipper").lineLimit(1) }
         }
     }
     private var destinationBox: some View {
@@ -360,6 +404,16 @@ private struct ScanView: View {
                 }.padding(5)
             }.buttonStyle(XPButtonStyle()).help(model.destination.path).disabled(model.busy || model.job != nil || model.demoMode)
         }
+    }
+}
+
+private struct DiskStatus: View {
+    @ObservedObject var session: AppModel
+    var body: some View {
+        HStack(spacing: 6) {
+            Text(session.phaseTitle)
+            if let state = session.state, state.phase == .scanning { Text(state.scanSpeedLabel()).monospacedDigit() }
+        }.lineLimit(1).font(.caption).foregroundStyle(.secondary)
     }
 }
 
@@ -761,7 +815,7 @@ private struct HistoryView: View {
                             }
                             Image(systemName: "folder.fill").foregroundStyle(xpGold)
                         }.padding(18).background(model.job?.id == job.id ? xpBlue.opacity(0.08) : .white)
-                    }.buttonStyle(.plain).help(job.jobPath).disabled(model.busy || model.comparisonRunning)
+                    }.buttonStyle(.plain).help(job.jobPath)
                     Divider()
                 }
                 if model.recentJobs.isEmpty { Image(systemName: "clock.arrow.circlepath").font(.system(size: 48, weight: .light)).foregroundStyle(xpEdge).padding(80) }
