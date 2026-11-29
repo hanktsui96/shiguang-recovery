@@ -1,6 +1,6 @@
 {
-  "version": "1.2.5",
-  "source_commit": "7c6b4f721c4e836855b5288ef8af0a31e569fe73",
-  "download_url": "https://github.com/hanktsui96/shiguang-recovery/releases/download/v1.2.5/ShiguangRecovery-1.2.5-macOS-arm64.zip",
-  "checksums_url": "https://github.com/hanktsui96/shiguang-recovery/releases/download/v1.2.5/SHA256SUMS.txt"
+  "version": "1.2.6",
+  "source_commit": "9811f591a81e9b73b88e4b9e4d51b67527d453b2",
+  "download_url": "https://github.com/hanktsui96/shiguang-recovery/releases/download/v1.2.6/ShiguangRecovery-1.2.6-macOS-arm64.zip",
+  "checksums_url": "https://github.com/hanktsui96/shiguang-recovery/releases/download/v1.2.6/SHA256SUMS.txt"
 }
