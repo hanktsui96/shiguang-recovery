@@ -279,9 +279,9 @@
     "en": "Download the local macOS recovery app."
   },
   "package_tip": {
-    "zh-Hant": "1.4.0 · Apple Silicon · macOS 14 或更新版本。使用臨時簽章，尚未經 Apple 公證。",
-    "yue-Hant": "1.4.0 · Apple Silicon · macOS 14 或更新版本。使用臨時簽章，尚未經 Apple 公證。",
-    "en": "Version 1.4.0 · Apple Silicon · macOS 14 or later. Ad-hoc signed; not notarized."
+    "zh-Hant": "1.4.2 · Apple Silicon · macOS 14 或更新版本。使用臨時簽章，尚未經 Apple 公證。",
+    "yue-Hant": "1.4.2 · Apple Silicon · macOS 14 或更新版本。使用臨時簽章，尚未經 Apple 公證。",
+    "en": "Version 1.4.2 · Apple Silicon · macOS 14 or later. Ad-hoc signed; not notarized."
   },
   "requirements_tip": {
     "zh-Hant": "macOS 14+、Apple Silicon。現有檔案比對需 Apple 命令列工具 Python 3；結果須另存實體磁碟。FFmpeg、Ollama 與視覺模型為選用依賴，未隨程式分發。較大或難解碼影片可能只預覽開頭約 20 秒。",
@@ -330,11 +330,11 @@
     "ja": "権限とデータの流れ"
   },
   "native_features": {
-    "zh-Hant": "多視窗・舊影片播放・本機標籤",
-    "yue-Hant": "多視窗・舊影片播放・本機標籤",
-    "zh-Hans": "多窗口・旧影片播放・本机标签",
-    "yue-Hans": "多窗口・旧影片播放・本机标签",
-    "en": "Multiple windows · Legacy video · Local labels",
-    "ja": "複数ウィンドウ・旧形式動画・ローカルラベル"
+    "zh-Hant": "像素 XP・離線手冊・快速看圖",
+    "yue-Hant": "像素 XP・離線手冊・快速看圖",
+    "zh-Hans": "像素 XP・离线手册・快速看图",
+    "yue-Hans": "像素 XP・离线手册・快速看图",
+    "en": "Pixel XP · Offline manual · Quick viewer",
+    "ja": "ピクセル XP・オフライン手引き・クイックビュー"
   }
 }
