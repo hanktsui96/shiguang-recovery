@@ -2,6 +2,7 @@
 import Foundation
 import AVFoundation
 import CryptoKit
+import ImageIO
 
 @main enum MediaChecks {
     static func item(_ url: URL, kind: MediaKind) throws -> RecoveredMedia {
@@ -19,6 +20,9 @@ import CryptoKit
         let asset = try await VideoDecoder.playableAsset(for: media)
         guard let image = await VideoDecoder.thumbnail(for: media, maxPixelSize: 340) else { throw RecoveryError("No decoded video frame") }
         precondition(max(image.width, image.height) <= 340)
+        try await checkTracks(asset)
+    }
+    static func checkTracks(_ asset: AVURLAsset) async throws {
         for type in [AVMediaType.video, .audio] {
             guard let track = try await asset.loadTracks(withMediaType: type).first else { continue }
             let reader = try AVAssetReader(asset: asset)
@@ -28,6 +32,80 @@ import CryptoKit
             guard reader.startReading(), output.copyNextSampleBuffer() != nil else { throw RecoveryError("Track did not decode") }
             reader.cancelReading()
         }
+    }
+
+    static func checkTransport(in folder: URL, base: URL) async throws {
+        guard let decoder = TransportPreview.decoderURL else {
+            print("SKIP: optional local FFmpeg transport preview checks")
+            return
+        }
+        let file = folder.appendingPathComponent("camera.m2ts")
+        let maker = Process()
+        maker.executableURL = decoder
+        maker.arguments = ["-nostdin", "-v", "error", "-stream_loop", "-1", "-i", base.path,
+                           "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-t", "23",
+                           "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "ac3",
+                           "-mpegts_m2ts_mode", "1", "-f", "mpegts", file.path]
+        try maker.run(); maker.waitUntilExit()
+        precondition(maker.terminationStatus == 0)
+        let media = try item(file, kind: .video)
+        let before = try digest(file)
+        try await checkPlayback(try await VideoDecoder.prepare(for: media))
+        let thumbnail = await VideoDecoder.thumbnail(for: media, maxPixelSize: 120)
+        precondition(thumbnail != nil && max(thumbnail!.width, thumbnail!.height) <= 120)
+        let still = try await TransportPreview.render(media, as: .thumbnail(120))
+        let image = CGImageSourceCreateWithURL(still.url as CFURL, nil).flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) }
+        precondition(image?.width == 120 && image?.height == 90)
+        let directory = try await checkedExcerpt(media)
+        precondition(!FileManager.default.fileExists(atPath: directory.path))
+        let after = try digest(file)
+        precondition(after == before)
+        var stale = media; stale.size += 1
+        do {
+            _ = try await VideoDecoder.prepare(for: stale)
+            throw RecoveryError("Stale transport stream accepted")
+        } catch VideoPreviewError.changed {}
+        let link = folder.appendingPathComponent("link.mts")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: file)
+        var linked = media; linked.url = link
+        do {
+            _ = try await VideoDecoder.prepare(for: linked)
+            throw RecoveryError("Linked transport stream accepted")
+        } catch VideoPreviewError.changed {}
+        let broken = folder.appendingPathComponent("broken.ts")
+        try Data(repeating: 0x47, count: 4096).write(to: broken)
+        do {
+            _ = try await VideoDecoder.prepare(for: item(broken, kind: .video))
+            throw RecoveryError("Empty transport stream accepted")
+        } catch VideoPreviewError.unreadable {}
+        print("PASS: transport thumbnails, bounded playable clip with audio, temporary cleanup, unchanged original, stale/link/invalid inputs")
+    }
+
+    static func checkPlayback(_ video: PreparedVideo) async throws {
+        let item = AVPlayerItem(asset: video.asset)
+        let player = AVPlayer(playerItem: item)
+        player.isMuted = true
+        defer { player.pause(); player.replaceCurrentItem(with: nil); withExtendedLifetime(video) {} }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(6))
+        while item.status == .unknown && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(50)) }
+        guard item.status == .readyToPlay else { throw RecoveryError("Preview player did not become ready") }
+        let start = player.currentTime().seconds
+        player.play()
+        while ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+            if player.currentTime().seconds - (start.isFinite ? start : 0) > 0.1 { return }
+        }
+        throw RecoveryError("Preview had a frame but the player did not advance")
+    }
+
+    static func checkedExcerpt(_ media: RecoveredMedia) async throws -> URL {
+        let video = try await VideoDecoder.prepare(for: media, compatibilityOnly: true)
+        guard let excerpt = video.excerpt else { throw RecoveryError("Expected a preview clip") }
+        let duration = try await video.asset.load(.duration).seconds
+        let audio = try await video.asset.loadTracks(withMediaType: .audio)
+        precondition((19...20.2).contains(duration) && !audio.isEmpty)
+        try await checkTracks(video.asset)
+        return excerpt.url.deletingLastPathComponent()
     }
     static func main() async throws {
         let args = CommandLine.arguments
@@ -80,6 +158,7 @@ import CryptoKit
         precondition(!accepted, "Invalid MPEG accepted")
         let brokenThumbnail = await VideoDecoder.thumbnail(for: fragment, maxPixelSize: 340)
         precondition(brokenThumbnail == nil)
+        try await checkTransport(in: temporary, base: video.url)
         print("PASS: bounded image/video thumbnails, video decoding, broken MPEG rejection, symlink and stale-file checks")
     }
 }

@@ -618,7 +618,7 @@ private final class ThumbnailCache: @unchecked Sendable {
             return NSImage(cgImage: decoded, size: .zero)
         }
         guard !Task.isCancelled else { return nil }
-        let triedVideo = item.kind == .video && ["mpg", "mpeg", "m2v"].contains(item.url.pathExtension.lowercased())
+        let triedVideo = item.kind == .video && (VideoDecoder.isTransport(item) || ["mpg", "mpeg", "m2v"].contains(item.url.pathExtension.lowercased()))
         if triedVideo,
            let decoded = await VideoDecoder.thumbnail(for: item, maxPixelSize: 340) {
             return NSImage(cgImage: decoded, size: .zero)
@@ -705,7 +705,10 @@ private struct MediaTile: View {
     @Published var image: NSImage?
     @Published var player: AVPlayer?
     @Published var loading = true
-    @Published var failed = false
+    @Published var failureKey: String?
+    @Published var isExcerpt = false
+    private var prepared: PreparedVideo?
+    private var retry: Task<Void, Never>?
     private var observation: NSKeyValueObservation?
     private var playbackFailure: AnyCancellable?
     private var generation = UUID()
@@ -713,39 +716,62 @@ private struct MediaTile: View {
     func load(_ media: RecoveredMedia) async {
         stop()
         let token = generation
-        loading = true; failed = false
+        loading = true; failureKey = nil
         if media.kind == .video {
-            do {
-                let asset = try await VideoDecoder.playableAsset(for: media)
-                guard generation == token, !Task.isCancelled else { return }
-                let item = AVPlayerItem(asset: asset)
-                player = AVPlayer(playerItem: item) // User starts playback; no autoplay.
-                observation = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
-                    Task { @MainActor [weak self] in
-                        guard let self, self.generation == token else { return }
-                        if item.status == .readyToPlay { self.loading = false }
-                        else if item.status == .failed { self.loading = false; self.failed = true; self.player?.pause() }
-                    }
-                }
-                playbackFailure = NotificationCenter.default.publisher(for: .AVPlayerItemFailedToPlayToEndTime, object: item)
-                    .receive(on: DispatchQueue.main).sink { [weak self] _ in
-                        self?.loading = false; self?.failed = true; self?.player?.pause()
-                    }
-            } catch {
-                guard generation == token else { return }
-                failed = true; loading = false
-            }
+            await loadVideo(media, token: token)
         } else {
             let decoded = await PhotoRenderer.shared.thumbnail(for: media, maxPixelSize: 2400)
             guard generation == token, !Task.isCancelled else { return }
             image = decoded.map { NSImage(cgImage: $0, size: .zero) }
-            failed = image == nil; loading = false
+            failureKey = image == nil ? "preview_unavailable" : nil; loading = false
         }
+    }
+    private func loadVideo(_ media: RecoveredMedia, token: UUID, compatibilityOnly: Bool = false) async {
+        do {
+            let video = try await VideoDecoder.prepare(for: media, compatibilityOnly: compatibilityOnly)
+            guard generation == token, !Task.isCancelled else { return }
+            prepared = video; isExcerpt = video.excerpt != nil
+            let item = AVPlayerItem(asset: video.asset)
+            player = AVPlayer(playerItem: item)
+            observation = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.generation == token, self.player?.currentItem === item else { return }
+                    if item.status == .readyToPlay { self.loading = false }
+                    else if item.status == .failed { self.playbackFailed(item, media: media, token: token) }
+                }
+            }
+            playbackFailure = NotificationCenter.default.publisher(for: .AVPlayerItemFailedToPlayToEndTime, object: item)
+                .receive(on: DispatchQueue.main).sink { [weak self] _ in self?.playbackFailed(item, media: media, token: token) }
+        } catch {
+            guard generation == token, !Task.isCancelled else { return }
+            switch error as? VideoPreviewError {
+            case .changed: failureKey = "preview_changed"
+            case .decoderMissing: failureKey = "preview_needs_ffmpeg"
+            default: failureKey = "preview_unavailable"
+            }
+            loading = false
+        }
+    }
+    private func playbackFailed(_ item: AVPlayerItem, media: RecoveredMedia, token: UUID) {
+        guard generation == token, player?.currentItem === item else { return }
+        let canRetry = VideoDecoder.isTransport(media) && !isExcerpt
+        clearPlayer()
+        if canRetry {
+            loading = true
+            retry = Task { await loadVideo(media, token: token, compatibilityOnly: true) }
+        } else {
+            failureKey = "preview_unavailable"; loading = false
+        }
+    }
+    private func clearPlayer() {
+        observation = nil; playbackFailure = nil
+        player?.pause(); player?.replaceCurrentItem(with: nil); player = nil
+        prepared = nil; isExcerpt = false
     }
     func stop() {
         generation = UUID()
-        observation = nil; playbackFailure = nil
-        player?.pause(); player?.replaceCurrentItem(with: nil); player = nil; image = nil
+        retry?.cancel(); retry = nil
+        clearPlayer(); image = nil
     }
 }
 
@@ -785,23 +811,28 @@ private struct MediaPreview: View {
                 .padding(14).background(LinearGradient(colors: [xpBlue, Color(red: 0.19, green: 0.46, blue: 0.90)], startPoint: .top, endPoint: .bottom))
             ZStack {
                 Color.black
-                if !session.failed {
+                if session.failureKey == nil {
                     if let player = session.player { NativeVideoPlayer(player: player) }
                     if let image = session.image { Image(nsImage: image).resizable().scaledToFit().padding(8) }
                 }
                 if session.loading { ProgressView().controlSize(.large).tint(.white) }
-                if session.failed {
-                    Label(model.t("preview_unavailable"), systemImage: "exclamationmark.triangle")
+                if let failureKey = session.failureKey {
+                    Label(model.t(failureKey), systemImage: "exclamationmark.triangle")
                         .foregroundStyle(.white).help(model.t("tip_preview_unavailable"))
                 }
             }
             HStack {
                 Text(item.url.pathExtension.uppercased())
                 Spacer()
+                if session.isExcerpt {
+                    Label(model.t("preview_excerpt"), systemImage: "film")
+                        .help(model.t("preview_excerpt") + " (≤ \(TransportPreview.clipSeconds) s)")
+                    Spacer()
+                }
                 Text(formattedBytes(item.size))
             }.font(.system(size: 11, design: .monospaced)).padding(10).background(xpCream)
         }.frame(width: 860, height: 620).overlay(Rectangle().stroke(xpBlue, lineWidth: 2))
-            .task(id: item.id) { await session.load(item) }
+            .task(id: item) { await session.load(item) }
             .onDisappear { session.stop() }
     }
 }

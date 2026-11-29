@@ -8,6 +8,8 @@ Apple Silicon, macOS 14+. Existing-file comparison needs `/usr/bin/python3` from
 
 The progress bar shows MB/s over roughly the last five seconds. Built-in viewers enlarge photos and play decodable videos; Sony SR2/ARW decoding and date extraction are supported. Format support does not make damaged fragments complete or restore missing data.
 
+M2TS/MTS/TS playback first uses macOS. If video decoding or timeline progression fails, an optional local Homebrew FFmpeg can create thumbnails and a compatibility preview of up to about 20 seconds. FFmpeg is not bundled. Previews leave recovered files unchanged and do not restore missing content.
+
 Classification, date sorting and search run in the background. Search input is debounced; thumbnails use bounded concurrency and caching.
 
 Choose one or more sources, each with its own job and controls, and a destination on another physical drive. The source is opened read only. When needed, macOS authorizes the selected device’s read-only open right. The same connected disk can reuse access within one app session; ejecting, disconnecting or quitting releases it. The worker and PhotoRec normally run as the user. Ad-hoc updates may still require reconfiguring Full Disk Access. Pause and wait for the paused state before disconnecting it. Resume is explicit, never automatic. Denied or cancelled resume authorization preserves progress; the permission prompt can open system disk-access settings. PhotoRec carving can mix existing and deleted files and usually cannot restore original names or directories.
