@@ -35,16 +35,14 @@ actor ResultsEngine {
     }
     private var revision = -1
     private var rows: [Row] = []
-    private var orderedPhotos: [Row]?
-    private var years: [Int] = []
+    private var orderedMedia: [MediaKind: [Row]] = [:]
 
-    func project(index: MediaIndex, comparison: ComparisonSnapshot?, catalog: PhotoCatalog,
+    func project(index: MediaIndex, comparison: ComparisonSnapshot?, catalog: PhotoCatalog, videos: VideoCatalog,
                  revision requested: Int, filter: ResultsFilter) -> ResultsProjection? {
         do {
             try Task.checkCancellation()
             if revision != requested {
                 var next: [Row] = []; next.reserveCapacity(index.items.count)
-                var foundYears = Set<Int>()
                 for (i, item) in index.items.enumerated() {
                     if i % 256 == 0 { try Task.checkCancellation() }
                     let id = String(decoding: item.url.path.utf8, as: UTF8.self)
@@ -52,23 +50,27 @@ actor ResultsEngine {
                     let status = record?.valid(for: item) == true ? record!.status : "pending"
                     let cached = catalog.files[id]
                     let facts = cached?.valid(for: item) == true ? cached : nil
-                    let year = facts?.year
-                    if item.kind == .photo && !item.isThumbnail && status != "existing", let year { foundYears.insert(year) }
-                    next.append(Row(item: item, status: status, name: item.name, date: facts?.date, year: year))
+                    let video = videos.files[id]
+                    let videoFacts = video?.valid(for: item) == true ? video : nil
+                    let date = item.kind == .video ? videoFacts?.date : facts?.date
+                    let year = item.kind == .video ? videoFacts?.year : facts?.year
+                    next.append(Row(item: item, status: status, name: item.name, date: date, year: year))
                 }
                 try Task.checkCancellation()
-                rows = next; years = foundYears.sorted(); orderedPhotos = nil; revision = requested
+                rows = next; orderedMedia.removeAll(); revision = requested
             }
-            if filter.media == .photo && filter.oldestFirst && orderedPhotos == nil {
-                orderedPhotos = try rows.filter { $0.item.kind == .photo }.sorted { a, b in
+            let ordered = [.photo, .video].contains(filter.media) && filter.oldestFirst
+            if ordered && orderedMedia[filter.media] == nil {
+                orderedMedia[filter.media] = try rows.filter { $0.item.kind == filter.media }.sorted { a, b in
                     try Task.checkCancellation()
                     if a.date != b.date { return (a.date ?? "9999") < (b.date ?? "9999") }
                     if a.item.modified != b.item.modified { return a.item.modified < b.item.modified }
                     return a.name.localizedStandardCompare(b.name) == .orderedAscending
                 }
             }
-            let source = filter.media == .photo && filter.oldestFirst ? orderedPhotos! : rows
-            var result = ResultsProjection(years: years)
+            let source = ordered ? orderedMedia[filter.media]! : rows
+            var result = ResultsProjection()
+            var years = Set<Int>()
             for (i, row) in source.enumerated() {
                 if i % 256 == 0 { try Task.checkCancellation() }
                 let item = row.item
@@ -86,19 +88,20 @@ actor ResultsEngine {
                 case .unmatched: if row.status != "unmatched" { continue }
                 case .pending: if row.status != "pending" && row.status != "error" { continue }
                 }
+                guard (filter.photosAllowed || item.kind != .photo), (filter.videosAllowed || item.kind != .video),
+                      filter.search.isEmpty || row.name.localizedCaseInsensitiveContains(filter.search) else { continue }
+                if let year = row.year { years.insert(year) }
                 if let year = filter.year {
-                    guard item.kind == .photo && (year == 0 ? row.year == nil : row.year == year) else { continue }
+                    guard year == 0 ? row.year == nil : row.year == year else { continue }
                 }
                 if let from = filter.fromYear, let to = filter.toYear {
-                    guard item.kind == .photo else { continue }
                     if let year = row.year { if year < from || year > to { continue } }
                     else if !filter.includeUnknown { continue }
                 }
-                guard (filter.photosAllowed || item.kind != .photo), (filter.videosAllowed || item.kind != .video),
-                      filter.search.isEmpty || row.name.localizedCaseInsensitiveContains(filter.search) else { continue }
                 result.items.append(item)
             }
             try Task.checkCancellation()
+            result.years = years.sorted()
             return result
         } catch { return nil }
     }

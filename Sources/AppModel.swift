@@ -33,7 +33,7 @@ final class AppModel: ObservableObject {
     @Published var previewItem: RecoveredMedia?
     @Published var index = MediaIndex(items: [], bytes: 0) { didSet { mediaRevision &+= 1; libraryChanged() } }
     @Published var recentJobs: [RecoveryConfig] = []
-    @Published var mediaFilter: MediaKind = .photo { didSet { scheduleResults() } }
+    @Published var mediaFilter: MediaKind = .photo { didSet { scheduleResults(); refreshVideoCatalog() } }
     @Published var search = "" { didSet { scheduleResults(debounce: true) } }
     @Published var hideThumbnails = true { didSet { scheduleResults() } }
     @Published var limit = 120
@@ -45,10 +45,12 @@ final class AppModel: ObservableObject {
     @Published var comparison: ComparisonSnapshot? { didSet { libraryChanged() } }
     @Published var comparisonRunning = false
     @Published var photoCatalog = PhotoCatalog() { didSet { libraryChanged() } }
+    @Published var videoCatalog = VideoCatalog() { didSet { libraryChanged() } }
+    @Published var videoCataloging = false
     @Published var cataloging = false
-    @Published var photoYear: Int? { didSet { scheduleResults() } }
-    @Published var photoYearStart: Int? { didSet { scheduleResults() } }
-    @Published var photoYearEnd: Int? { didSet { scheduleResults() } }
+    @Published var selectedYear: Int? { didSet { scheduleResults() } }
+    @Published var yearStart: Int? { didSet { scheduleResults() } }
+    @Published var yearEnd: Int? { didSet { scheduleResults() } }
     @Published var includeUnknownDates = true { didSet { scheduleResults() } }
     @Published var yearRangeEditor = false
     @Published var oldestFirst = true { didSet { scheduleResults() } }
@@ -74,14 +76,16 @@ final class AppModel: ObservableObject {
     private var polling = false
     private var lastIndexedFound: Int?
     private var lastComparisonStamp: ComparisonFiles.Stamp?
+    private var videoCatalogTask: Task<Void, Never>?
+    private var lastVideoCatalogSignature: String?
 
     private func libraryChanged() { libraryRevision &+= 1; scheduleResults() }
     private func scheduleResults(debounce: Bool = false) {
         resultsGeneration &+= 1
         let generation = resultsGeneration, revision = libraryRevision
-        let inputIndex = index, inputComparison = comparison, inputCatalog = photoCatalog
+        let inputIndex = index, inputComparison = comparison, inputCatalog = photoCatalog, inputVideos = videoCatalog
         let filter = ResultsFilter(media: mediaFilter, existing: existingFilter, hideThumbnails: hideThumbnails, search: search,
-            year: photoYear, fromYear: photoYearStart, toYear: photoYearEnd, includeUnknown: includeUnknownDates,
+            year: selectedYear, fromYear: yearStart, toYear: yearEnd, includeUnknown: includeUnknownDates,
             oldestFirst: oldestFirst, photosAllowed: job?.photos != false, videosAllowed: job?.videos != false)
         resultsTask?.cancel()
         if !resultsUpdating { resultsUpdating = true }
@@ -90,7 +94,7 @@ final class AppModel: ObservableObject {
             if debounce { try? await Task.sleep(nanoseconds: 150_000_000) }
             else { await Task.yield() }
             guard !Task.isCancelled else { return }
-            let value = await engine.project(index: inputIndex, comparison: inputComparison, catalog: inputCatalog, revision: revision, filter: filter)
+            let value = await engine.project(index: inputIndex, comparison: inputComparison, catalog: inputCatalog, videos: inputVideos, revision: revision, filter: filter)
             guard let self, !Task.isCancelled, self.resultsGeneration == generation, let value else { return }
             self.results = value; self.resultsUpdating = false; self.resultsTask = nil
         }
@@ -115,7 +119,10 @@ final class AppModel: ObservableObject {
     }
     func match(for item: RecoveredMedia) -> FileComparison? { comparison?.record(for: item) }
     func matchStatus(_ item: RecoveredMedia) -> String { match(for: item)?.status ?? "pending" }
-    var photoYears: [Int] { results.years }
+    func mediaDate(for item: RecoveredMedia) -> String? {
+        item.kind == .video ? videoCatalog.facts(for: item)?.date : photoCatalog.facts(for: item)?.date
+    }
+    var mediaYears: [Int] { results.years }
     var comparisonCounts: (existing: Int, unmatched: Int, pending: Int) {
         (results.existing, results.unmatched, results.pending)
     }
@@ -124,18 +131,19 @@ final class AppModel: ObservableObject {
         return t(phase == .completed ? "complete" : phase.rawValue)
     }
     var filteredItems: [RecoveredMedia] { results.items }
-    func acceptsPhotoYearRange(_ item: RecoveredMedia) -> Bool {
-        guard let from = photoYearStart, let to = photoYearEnd else { return true }
-        guard item.kind == .photo else { return false }
-        guard let year = photoCatalog.facts(for: item)?.year else { return includeUnknownDates }
+    func acceptsYearRange(_ item: RecoveredMedia) -> Bool {
+        guard let from = yearStart, let to = yearEnd else { return true }
+        let year = item.kind == .video ? videoCatalog.facts(for: item)?.year : photoCatalog.facts(for: item)?.year
+        guard let year else { return includeUnknownDates }
         return year >= from && year <= to
     }
-    func clearPhotoYearRange() { photoYear = nil; photoYearStart = nil; photoYearEnd = nil }
-    func applyPhotoYearRange(_ from: Int, _ to: Int) {
+    func clearYearFilter() { selectedYear = nil; yearStart = nil; yearEnd = nil }
+    func applyYearRange(_ from: Int, _ to: Int) {
         guard from >= 1900, to <= Calendar.current.component(.year, from: Date()) + 1, from <= to else { return }
-        photoYear = nil; photoYearStart = from; photoYearEnd = to
-        mediaFilter = .photo; limit = 120; yearRangeEditor = false
+        selectedYear = nil; yearStart = from; yearEnd = to
+        limit = 120; yearRangeEditor = false
     }
+    func selectYear(_ value: Int?) { clearYearFilter(); selectedYear = value; limit = 120 }
     var canResume: Bool { job?.canResume == true && !busy && state?.phase != .completed }
     var canStart: Bool { !demoMode && !busy && !comparisonRunning && source != nil && (photos || videos) }
     var destinationLabel: String { destination.lastPathComponent }
@@ -398,6 +406,7 @@ final class AppModel: ObservableObject {
             if self.job?.id == id {
                 if let updated { index = updated }
                 refreshPhotoCatalog()
+                refreshVideoCatalog()
             }
             indexing = false
         }
@@ -405,6 +414,7 @@ final class AppModel: ObservableObject {
 
     func selectJob(_ config: RecoveryConfig) {
         if (busy || comparisonRunning) && job?.id != config.id { return }
+        videoCatalogTask?.cancel(); videoCatalogTask = nil; videoCataloging = false; lastVideoCatalogSignature = nil
         job = config
         state = try? JobFiles.read(RecoveryState.self, from: config.stateURL)
         imageSource = config.source.disk == nil ? config.source : nil
@@ -416,7 +426,8 @@ final class AppModel: ObservableObject {
         launchingSince = nil
         comparison = nil
         photoCatalog = PhotoCatalog.read(config.jobURL)
-        clearPhotoYearRange()
+        videoCatalog = VideoCatalog.read(config.jobURL)
+        clearYearFilter()
         lastCatalogSignature = nil
         lastComparisonRead = .distantPast
         lastComparisonStamp = nil
@@ -425,6 +436,7 @@ final class AppModel: ObservableObject {
 
     func newScan() {
         guard !busy && !comparisonRunning else { return }
+        videoCatalogTask?.cancel(); videoCatalogTask = nil; videoCataloging = false; lastVideoCatalogSignature = nil
         job = nil
         state = nil
         index = MediaIndex(items: [], bytes: 0)
@@ -432,7 +444,8 @@ final class AppModel: ObservableObject {
         selectedDiskID = nil
         comparison = nil
         photoCatalog = PhotoCatalog()
-        clearPhotoYearRange()
+        videoCatalog = VideoCatalog()
+        clearYearFilter()
         lastCatalogSignature = nil
         lastComparisonStamp = nil
         section = .scan
@@ -494,6 +507,7 @@ final class AppModel: ObservableObject {
                 if let snapshot = result.1 { lastComparisonStamp = result.0; comparison = snapshot }
                 if comparisonRunning != result.2 { comparisonRunning = result.2 }
                 refreshPhotoCatalog()
+                refreshVideoCatalog()
             }
             comparisonReading = false
         }
@@ -552,6 +566,20 @@ final class AppModel: ObservableObject {
             }.value
             if self.job?.id == id { photoCatalog = updated }
             cataloging = false
+        }
+    }
+    func refreshVideoCatalog() {
+        guard !demoMode, !videoCataloging, [.all, .video].contains(mediaFilter), let job else { return }
+        let signature = "\(job.id):\(mediaRevision)"
+        guard lastVideoCatalogSignature != signature else { return }
+        lastVideoCatalogSignature = signature
+        videoCataloging = true
+        let items = index.items, cache = videoCatalog
+        videoCatalogTask = Task { [weak self] in
+            let worker = Task.detached(priority: .utility) { await VideoCatalog.build(items, job: job.jobURL, cached: cache) }
+            let updated = await withTaskCancellationHandler { await worker.value } onCancel: { worker.cancel() }
+            guard let self, !Task.isCancelled, self.job?.id == job.id else { return }
+            self.videoCatalog = updated; self.videoCataloging = false; self.videoCatalogTask = nil
         }
     }
     func openLog() {

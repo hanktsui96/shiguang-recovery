@@ -14,7 +14,7 @@ Choose a source and a destination on another physical drive. The source is opene
 
 After pausing, compare the source's current media inventory. **Hide existing** first checks complete-file SHA-256, then checks complete recovered content against a corresponding data range within an existing file. The latter applies to read-only, unencrypted APFS on a single physical store; physical overlap, size and samples only identify candidates and never confirm a match. Pending and unreadable items remain visible. “No match” is not proof of deletion. Filtering does not delete recovered output. Encrypted sources and APFS containers spanning physical drives are not supported.
 
-Year filters and oldest-first sorting use dates recorded inside images, not deletion dates; camera clocks may be wrong. Unknown dates are retained by default.
+Year filters preserve the selected photo/video category. Dates come from embedded media metadata; years prefer valid embedded date strings before UTC normalization. They are not deletion dates; device clocks may be wrong. Missing or invalid dates stay unknown and remain visible by default.
 
 30 language choices and optional Mars display styles. Some help text falls back to English.
 

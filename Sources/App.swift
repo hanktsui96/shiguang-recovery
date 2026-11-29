@@ -424,12 +424,12 @@ private struct ResultsView: View {
             if model.job != nil { ProgressStrip() }
             HStack(spacing: 8) {
                 ForEach([MediaKind.all, .photo, .video, .fragment], id: \.self) { kind in
-                    Button { model.mediaFilter = kind; if kind != .photo { model.clearPhotoYearRange() }; model.limit = 120 } label: {
+                    Button { model.mediaFilter = kind; model.limit = 120 } label: {
                         Image(systemName: kind == .all ? "square.grid.2x2" : kind == .photo ? "photo" : kind == .video ? "film" : "puzzlepiece.extension").frame(width: 20, height: 18)
                     }.buttonStyle(XPButtonStyle(selected: model.mediaFilter == kind)).help(model.t(kind == .all ? "all" : kind == .photo ? "photo" : kind == .video ? "video" : "fragments")).accessibilityLabel(model.t(kind == .all ? "all" : kind == .photo ? "photo" : kind == .video ? "video" : "fragments"))
                 }
                 Spacer()
-                PhotoYearMenu()
+                MediaYearMenu()
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                     TextField(model.t("search"), text: $model.search).textFieldStyle(.plain)
@@ -454,29 +454,29 @@ private struct ResultsView: View {
     }
 }
 
-private struct PhotoYearMenu: View {
+private struct MediaYearMenu: View {
     @EnvironmentObject var model: AppModel
     var body: some View {
         Menu {
-            Button(model.t("all_years")) { model.clearPhotoYearRange(); model.limit = 120 }
+            Button(model.t("all_years")) { model.clearYearFilter(); model.limit = 120 }
             Button(model.t("year_range")) { model.yearRangeEditor = true }
-            ForEach(model.photoYears, id: \.self) { year in
-                Button(String(year)) { model.clearPhotoYearRange(); model.photoYear = year; model.mediaFilter = .photo; model.limit = 120 }
+            ForEach(model.mediaYears, id: \.self) { year in
+                Button(String(year)) { model.selectYear(year) }
             }
-            Button(model.t("unknown_date")) { model.clearPhotoYearRange(); model.photoYear = 0; model.mediaFilter = .photo; model.limit = 120 }
+            Button(model.t("unknown_date")) { model.selectYear(0) }
             Divider()
             Toggle(model.t("oldest_first"), isOn: $model.oldestFirst)
         } label: {
             HStack(spacing: 5) {
-                Image(systemName: model.cataloging ? "hourglass" : "calendar")
+                Image(systemName: model.cataloging || model.videoCataloging ? "hourglass" : "calendar")
                 Text(label).lineLimit(1)
             }
-        }.menuStyle(.borderlessButton).fixedSize().frame(maxWidth: 155).help(model.t("tip_photo_date"))
-            .popover(isPresented: $model.yearRangeEditor) { PhotoYearRangeEditor().environmentObject(model) }
+        }.menuStyle(.borderlessButton).fixedSize().frame(maxWidth: 155).help(model.t("tip_media_date"))
+            .popover(isPresented: $model.yearRangeEditor) { MediaYearRangeEditor().environmentObject(model) }
     }
     private var label: String {
-        if let from = model.photoYearStart, let to = model.photoYearEnd { return "\(from)–\(to)" }
-        return model.photoYear.map { $0 == 0 ? model.t("unknown_date") : String($0) } ?? model.t("all_years")
+        if let from = model.yearStart, let to = model.yearEnd { return "\(from)–\(to)" }
+        return model.selectedYear.map { $0 == 0 ? model.t("unknown_date") : String($0) } ?? model.t("all_years")
     }
 }
 
@@ -485,7 +485,7 @@ private struct PhotoYearMenu: View {
     @Published var to = ""
     var valid: Bool { guard let a = Int(from), let b = Int(to) else { return false }; return a >= 1900 && b <= Calendar.current.component(.year, from: Date()) + 1 && a <= b }
 }
-private struct PhotoYearRangeEditor: View {
+private struct MediaYearRangeEditor: View {
     @EnvironmentObject var model: AppModel
     @StateObject private var fields = YearRangeFields()
     var body: some View {
@@ -499,11 +499,11 @@ private struct PhotoYearRangeEditor: View {
             HStack {
                 Toggle(model.t("include_unknown_dates"), isOn: $model.includeUnknownDates).toggleStyle(.checkbox)
                 Spacer()
-                Button { if let from = Int(fields.from), let to = Int(fields.to) { model.applyPhotoYearRange(from, to) } } label: { Image(systemName: "checkmark").foregroundStyle(xpGreen) }
+                Button { if let from = Int(fields.from), let to = Int(fields.to) { model.applyYearRange(from, to) } } label: { Image(systemName: "checkmark").foregroundStyle(xpGreen) }
                     .buttonStyle(XPButtonStyle()).disabled(!fields.valid).accessibilityLabel(model.t("ok"))
             }
         }.font(.custom(model.language.fontName, size: 13)).padding(18).frame(width: 275).background(xpCream)
-            .onAppear { fields.from = String(model.photoYearStart ?? model.photoYears.first ?? 1900); fields.to = String(model.photoYearEnd ?? model.photoYears.last ?? Calendar.current.component(.year, from: Date())) }
+            .onAppear { fields.from = String(model.yearStart ?? model.mediaYears.first ?? 1900); fields.to = String(model.yearEnd ?? model.mediaYears.last ?? Calendar.current.component(.year, from: Date())) }
     }
 }
 
@@ -623,7 +623,7 @@ private struct MediaTile: View {
                 Image(systemName: statusIcon).foregroundStyle(status == "existing" ? xpGreen : xpBlue).help(tooltip).accessibilityLabel(model.t(status == "error" ? "error" : status))
                 Text(item.name).lineLimit(1).truncationMode(.middle)
             }.font(.custom(model.language.fontName, size: 12))
-            HStack { Text(model.photoCatalog.facts(for: item)?.date ?? item.url.pathExtension.uppercased()); Spacer(); Text(formattedBytes(item.size)) }.font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary).help(model.t("tip_photo_date"))
+            HStack { Text(model.mediaDate(for: item) ?? item.url.pathExtension.uppercased()); Spacer(); Text(formattedBytes(item.size)) }.font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary).help(model.t("tip_media_date"))
         }
         .task(id: "\(item.id):\(item.size):\(item.modified.timeIntervalSince1970)") { await preview.load(item) }
         .onDisappear { preview.clear() }

@@ -43,7 +43,7 @@ import Foundation
         for _ in 0..<1000 {
             for _ in 0..<5 { let c = model.comparisonCounts; checksum += c.existing + c.unmatched + c.pending }
             for _ in 0..<4 { checksum += model.filteredItems.count }
-            checksum += model.photoYears.count
+            checksum += model.mediaYears.count
         }
         let elapsed = ProcessInfo.processInfo.systemUptime - started
         precondition(checksum > 0 && count > 0)

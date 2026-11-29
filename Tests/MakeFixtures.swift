@@ -30,6 +30,11 @@ for (ext, type) in [("jpg", UTType.jpeg), ("png", UTType.png), ("heic", UTType.h
 let videoURL = folder.appendingPathComponent("sample.mp4")
 if FileManager.default.fileExists(atPath: videoURL.path) { try FileManager.default.removeItem(at: videoURL) }
 let writer = try AVAssetWriter(outputURL: videoURL, fileType: .mp4)
+let recorded = AVMutableMetadataItem()
+recorded.identifier = .quickTimeMetadataCreationDate
+recorded.value = "2015-12-31T23:30:00-08:00" as NSString
+recorded.dataType = kCMMetadataBaseDataType_UTF8 as String
+writer.metadata = [recorded]
 let input = AVAssetWriterInput(mediaType: .video, outputSettings: [AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 320, AVVideoHeightKey: 240])
 let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32ARGB, kCVPixelBufferWidthKey as String: 320, kCVPixelBufferHeightKey as String: 240, kCVPixelBufferCGImageCompatibilityKey as String: true, kCVPixelBufferCGBitmapContextCompatibilityKey as String: true])
 writer.add(input)

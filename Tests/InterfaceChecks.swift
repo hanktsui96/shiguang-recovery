@@ -40,33 +40,60 @@ import Foundation
         model.photoCatalog.files[items[1].id] = PhotoFacts(size: 1000, modified: date.timeIntervalSince1970, width: 640, height: 480, date: "2015-03-10", dateSource: "Exif.DateTimeOriginal")
         model.photoCatalog.files[items[3].id] = PhotoFacts(size: 1000, modified: date.timeIntervalSince1970, width: 640, height: 480, date: "2011-03-10", dateSource: "Exif.DateTimeOriginal")
         await model.waitForResults()
-        precondition(model.photoYears == [2011, 2015])
+        precondition(model.mediaYears == [2011, 2015])
         await model.waitForResults()
         precondition(model.filteredItems.first?.id == items[3].id, "Camera date order must precede recovery timestamp order")
-        model.photoYear = 2015
+        model.selectedYear = 2015
         await model.waitForResults()
         precondition(model.filteredItems.map(\.id) == [items[1].id])
-        model.photoYear = 0
+        model.selectedYear = 0
         await model.waitForResults()
         precondition(Set(model.filteredItems.map(\.id)) == Set([items[0].id, items[2].id]))
-        model.photoYear = nil
-        model.applyPhotoYearRange(2012, 2020)
+        model.selectedYear = nil
+        model.applyYearRange(2012, 2020)
         await model.waitForResults()
         precondition(Set(model.filteredItems.map(\.id)) == Set([items[0].id, items[1].id, items[2].id]), "Unknown dates must be retained by default")
         model.includeUnknownDates = false
         await model.waitForResults()
         precondition(model.filteredItems.map(\.id) == [items[1].id])
-        model.clearPhotoYearRange()
+        model.clearYearFilter()
         model.search = "f1"
         model.search = "f3"
         await model.waitForResults()
         precondition(model.filteredItems.map(\.id) == [items[3].id], "A cancelled older search must not replace the latest results")
         model.search = ""
         await model.waitForResults()
+        let movies = (0..<3).map { RecoveredMedia(url: URL(fileURLWithPath: "/tmp/DEMO/movie\($0).mp4"), size: 1000, modified: date, kind: .video, isThumbnail: false, isBroken: false) }
+        model.index = MediaIndex(items: items + movies, bytes: 8000)
+        model.videoCatalog.files[movies[0].id] = VideoFacts(size: 1000, modified: date.timeIntervalSince1970, date: "2015-03-11", dateSource: "AVAsset.creationDate")
+        model.videoCatalog.files[movies[1].id] = VideoFacts(size: 1000, modified: date.timeIntervalSince1970, date: "2018-09-01", dateSource: "AVAsset.creationDate")
+        model.mediaFilter = .video
+        await model.waitForResults()
+        precondition(model.mediaYears == [2015, 2018], "The video menu must use video dates, not photo-only years")
+        model.selectYear(2015)
+        await model.waitForResults()
+        precondition(model.mediaFilter == .video && model.filteredItems.map(\.id) == [movies[0].id], "Selecting a video year must preserve the video category")
+        model.selectYear(0)
+        await model.waitForResults()
+        precondition(model.mediaFilter == .video && model.filteredItems.map(\.id) == [movies[2].id])
+        model.includeUnknownDates = true
+        model.applyYearRange(2012, 2020)
+        await model.waitForResults()
+        precondition(model.mediaFilter == .video && Set(model.filteredItems.map(\.id)) == Set(movies.map(\.id)), "Video ranges must retain unknown dates when enabled")
+        model.includeUnknownDates = false
+        await model.waitForResults()
+        precondition(model.filteredItems.map(\.id) == [movies[0].id, movies[1].id])
+        model.selectYear(2015); model.mediaFilter = .all
+        await model.waitForResults()
+        precondition(model.mediaFilter == .all && Set(model.filteredItems.map(\.id)) == Set([items[1].id, movies[0].id]), "All-media years must include matching photos and videos")
+        model.clearYearFilter(); model.mediaFilter = .video
+        model.index.items[5].size += 1
+        await model.waitForResults()
+        precondition(model.mediaYears == [2018], "Changed video files must not retain stale dates")
         model.chooseMartian(.cantoneseTraditional)
         precondition(model.language == .cantoneseTraditional && model.martianMode)
         model.chooseLanguage(.japanese)
         precondition(model.language == .japanese && !model.martianMode)
-        print("PASS: 30 core language packs, exact Chinese labels, stale-match invalidation, default existing exclusion, errors/pending retained, thumbnail counts, Mars/base-language switching")
+        print("PASS: language packs; stale matches/dates; video year, unknown date and range preserve category; mixed-media years; retained errors/pending; latest search")
     }
 }

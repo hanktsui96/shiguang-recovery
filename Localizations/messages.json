@@ -1301,12 +1301,6 @@
     "en": "The complete image bytes still remain inside a current source media file. This does not prove the original photo file still exists. Hidden only; all recovered output is retained.",
     "ja": "同じ画像全体が既存メディア内にあります（RAW/TIFFのプレビューなど）。表示だけを隠し、復元ファイルは残します。"
   },
-  "tip_photo_date": {
-    "zh-Hant": "依相片內記錄的日期分組，不是刪除日期。日期缺漏時不以恢復檔建立時間猜測；相片內日期也可能不準確。",
-    "yue-Hant": "按相片入面記錄嘅日期分組，唔係刪除日期。冇日期唔會用恢復檔建立時間估；相片入面嘅日期亦可能唔準。",
-    "en": "Groups by dates recorded inside the image, not deletion dates. Missing dates are not guessed from recovery file creation times. Camera metadata may be inaccurate.",
-    "ja": "画像内の日付で分類します。削除日ではありません。復元ファイルの作成時刻から推測せず、画像内の日付も正確とは限りません。"
-  },
   "year_range": {
     "zh-Hant": "年份範圍…",
     "yue-Hant": "年份範圍…",
@@ -1363,5 +1357,12 @@
     "yue-Hant": "檔案可能唔完整或者解碼器未支援。可以用右上角掣喺其他程式開；恢復檔會保留。",
     "en": "The file may be incomplete or unsupported. Try another app using the top-right button. The recovered file is retained.",
     "ja": "ファイルが不完全か、デコーダーが未対応の可能性があります。右上のボタンで別のアプリを試せます。復元ファイルは保持します。"
+  },
+  "tip_media_date": {
+    "zh-Hant": "依相片或影片內記錄的日期篩選，不是刪除日期。缺少日期時保留為未知，不以恢復檔案時間猜測；內嵌日期也可能不準確。",
+    "yue-Hant": "依相片或影片內記錄的日期篩選，不是刪除日期。缺少日期時保留為未知，不以恢復檔案時間猜測；內嵌日期也可能不準確。",
+    "en": "Filters the current category by dates stored inside photos or videos, not deletion dates. Missing dates stay unknown; recovery file timestamps are never substituted. Embedded dates can be inaccurate.",
+    "ja": "現在の種類を写真・動画内の日付で絞り込みます。削除日ではありません。不明な日付を復元ファイルの時刻から推測しません。",
+    "fr": "Filtre la catégorie actuelle par les dates intégrées aux photos ou vidéos, pas par la date de suppression. Les dates manquantes restent inconnues."
   }
 }
