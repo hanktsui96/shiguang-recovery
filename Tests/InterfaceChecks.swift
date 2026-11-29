@@ -118,6 +118,18 @@ import Foundation
     }
     @MainActor static func main() async throws {
         let table = try JSONDecoder().decode(I18n.Table.self, from: Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1])))
+        let guideURL = URL(fileURLWithPath: CommandLine.arguments[1]).deletingLastPathComponent().appendingPathComponent("manual.json")
+        let guide = try JSONDecoder().decode(I18n.Table.self, from: Data(contentsOf: guideURL))
+        precondition(Set(guide.keys) == Set(["scan", "comparison", "dates", "browser", "playback", "windows", "vision", "opening"]))
+        for language in InterfaceLanguage.allCases {
+            let source = language == .simplified ? "zh-Hant" : language == .cantoneseSimplified ? "yue-Hant" : language.rawValue
+            for (topic, translations) in guide {
+                precondition(translations[source]?.isEmpty == false, "Missing manual topic \(topic) for \(source)")
+            }
+            precondition(I18n.text("vision", language: language, table: guide).contains("11434"))
+            precondition(I18n.text("dates", language: language, table: guide).contains("2020"))
+            for key in ["feature_manual", "manual_find", "manual_no_results"] { precondition(table[key]?[source]?.isEmpty == false) }
+        }
         let keys = ["start", "pause", "resume", "compare", "existing", "unmatched", "pending", "read_only", "scan", "files", "history", "scan_speed", "tip_scan_speed", "close", "preview_unavailable", "preview_excerpt", "preview_changed", "preview_needs_ffmpeg", "disk_access_help", "favorite_add", "favorite_remove", "favorites_only", "previous_media", "next_media", "file_info", "capture_date", "modified_date", "copy_file", "drag_to_copy", "local_vision", "analyze_media", "vision_offline", "vision_no_model", "vision_failed", "play_pause", "play_position", "play_speed", "sound_volume", "mute_sound", "settings", "autoplay_on_open", "preview_window_size", "window_size_standard", "window_size_large", "recenter_preview", "open_new_window", "new_gallery_window", "tile_previews", "cancel"]
         for language in InterfaceLanguage.allCases {
             for key in keys {

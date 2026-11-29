@@ -1,5 +1,9 @@
 # 拾光恢復 · Shiguang Recovery
 
+原創像素 CRT、磁片及資料夾圖示搭配可關閉的靜態 CRT 紋理；快速看圖器支援影像縮放與配合視窗。
+
+可從 XP 或 macOS「說明」選單開啟可搜尋的離線功能手冊，涵蓋 30 種介面語言。預設大預覽約佔可用螢幕寬高的九成，視窗可自由縮放。
+
 [English](README.en.md) · [下載](https://github.com/hanktsui96/shiguang-recovery/releases) · [原始碼](https://github.com/hanktsui96/shiguang-recovery)
 
 開源 macOS 相片與影片恢復程式，在本機處理資料。

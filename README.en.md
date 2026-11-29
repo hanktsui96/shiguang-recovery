@@ -1,5 +1,9 @@
 # Shiguang Recovery · 拾光恢復
 
+Original pixel CRT, floppy and folder icons, optional static CRT texture, and a quick viewer with zoom and fit-to-window.
+
+Open the searchable offline feature manual from the XP or macOS Help menu; it covers 30 interface languages. Large previews initially use about 90% of available screen width and height and can be resized.
+
 [繁體中文](README.md) · [Downloads](https://github.com/hanktsui96/shiguang-recovery/releases)
 
 An open-source photo and video recovery app for macOS. Data is processed locally.

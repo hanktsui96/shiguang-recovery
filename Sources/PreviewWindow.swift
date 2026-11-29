@@ -9,8 +9,8 @@ enum PreviewWindowSize: String, CaseIterable {
     var label: String { self == .maximized ? "maximize" : "window_size_" + rawValue }
     func initial(in screen: NSRect) -> NSSize {
         let base = MediaPreviewWindow.initial
-        let width = self == .standard ? base.width : max(base.width, (screen.width * 0.80).rounded())
-        let height = self == .standard ? base.height : max(base.height, (screen.height * 0.85).rounded())
+        let width = self == .standard ? base.width : max(base.width, (screen.width * 0.90).rounded())
+        let height = self == .standard ? base.height : max(base.height, (screen.height * 0.90).rounded())
         return NSSize(width: min(width, screen.width), height: min(height, screen.height))
     }
 }
@@ -96,10 +96,6 @@ final class MediaPreviewWindow: NSWindow {
             expandedFrame = frame
         }
     }
-    var sizeToRemember: NSSize {
-        if let expandedFrame, let normalFrame, frame.size == expandedFrame.size { return normalFrame.size }
-        return frame.size
-    }
 }
 
 // AppKit owns the document window independently of the gallery's SwiftUI view.
@@ -107,8 +103,6 @@ final class MediaPreviewWindow: NSWindow {
     @ObservedObject var model: AppModel
     private static let controllers = NSMapTable<MediaDocument, Controller>.weakToStrongObjects()
     private static let requests = NSMapTable<AppModel, NSNumber>.weakToStrongObjects()
-    private static var lastSize: NSSize?
-    private static var lastPreference: PreviewWindowSize?
 
     static func recenter(_ model: AppModel) {
         if let controller = (NSApp.keyWindow as? MediaPreviewWindow)?.delegate as? Controller { controller.center() }
@@ -182,28 +176,27 @@ final class MediaPreviewWindow: NSWindow {
             let item = doc.cursor.current
             let screen = (gallery.screen ?? NSScreen.main)?.visibleFrame ?? gallery.frame
             let preference = PreviewWindowSize(rawValue: UserDefaults.standard.string(forKey: PreviewWindowSize.preferenceKey) ?? "") ?? .large
-            if preference != MediaPreviewPresenter.lastPreference {
-                MediaPreviewPresenter.lastSize = nil; MediaPreviewPresenter.lastPreference = preference
-            }
-            let preferred = MediaPreviewPresenter.lastSize ?? preference.initial(in: screen)
-            let size = NSSize(width: min(preferred.width, screen.width), height: min(preferred.height, screen.height))
+            let size = preference.initial(in: screen)
             let window = MediaPreviewWindow(contentRect: NSRect(origin: .zero, size: size),
                 styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
             window.isRestorable = false
             window.tabbingMode = .disallowed
-            window.title = item.name; window.titleVisibility = .hidden
-            window.titlebarAppearsTransparent = true
-            window.isMovableByWindowBackground = false
+            window.title = item.name
+            XPWindowAppearance.apply(to: window)
             window.collectionBehavior = [.fullScreenAuxiliary]
-            for button in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] { window.standardWindowButton(button)?.isHidden = true }
             let content = MediaBrowserContent(document: doc, zoom: { [weak window] in window?.togglePreviewZoom() })
                 .environmentObject(next).foregroundStyle(xpInk).preferredColorScheme(.light)
                 .ignoresSafeArea(.container, edges: .top)
-            let host = NSHostingController(rootView: content)
+            // The native frame owns the viewport even while the preview has no loaded media.
+            let viewport = NSView(frame: NSRect(origin: .zero, size: size))
+            let host = NSHostingView(rootView: content)
             host.sizingOptions = []
-            window.contentViewController = host
-            window.contentMinSize = MediaPreviewWindow.minimum
+            host.frame = viewport.bounds
+            host.autoresizingMask = [.width, .height]
+            viewport.addSubview(host)
+            window.contentView = viewport
+            window.minSize = MediaPreviewWindow.minimum
             let openCount = NSApp.orderedWindows.compactMap { $0 as? MediaPreviewWindow }.count
             let stagger = CGFloat(openCount % 6) * 24
             let x = min(screen.maxX - size.width, screen.midX - size.width / 2 + stagger)
@@ -241,14 +234,13 @@ final class MediaPreviewWindow: NSWindow {
         }
         func windowWillClose(_ notification: Notification) {
             guard let window = notification.object as? MediaPreviewWindow, window === panel else { return }
-            MediaPreviewPresenter.lastSize = window.sizeToRemember
             browserChanges = nil; closed = nil; displaysChanged = nil; panel = nil
             NSApp.removeWindowsItem(window)
             if let document {
                 MediaPreviewPresenter.controllers.removeObject(forKey: document)
                 model?.closePreview(document)
             }
-            window.contentViewController = nil
+            window.contentView = nil
         }
     }
     func makeNSView(context: Context) -> Anchor { Anchor() }
@@ -259,6 +251,11 @@ struct PreviewTitleDrag: NSViewRepresentable {
     final class Surface: NSView {
         override var mouseDownCanMoveWindow: Bool { false }
         override func mouseDown(with event: NSEvent) {
+            if event.clickCount == 2 {
+                if let media = window as? MediaPreviewWindow { media.togglePreviewZoom() }
+                else { window?.zoom(nil) }
+                return
+            }
             window?.performDrag(with: event)
             (window as? MediaPreviewWindow)?.keepTitleVisible()
         }

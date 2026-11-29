@@ -24,15 +24,14 @@ struct VisionPanel: View {
                 Text("Ollama").fontWeight(.semibold)
                 Spacer()
                 Text("127.0.0.1").font(.system(.caption, design: .monospaced))
-                TextField("11434", text: $port).frame(width: 49).accessibilityLabel("Ollama TCP port")
+                TextField("11434", text: $port).textFieldStyle(.plain).padding(3).frame(width: 49).background(.white).border(.gray).accessibilityLabel("Ollama TCP port")
                     .disabled(panel.attempt != nil)
                 Button { panel.refresh += 1 } label: { Image(systemName: "arrow.clockwise") }
                     .help(model.t("refresh")).accessibilityLabel(model.t("refresh")).disabled(panel.attempt != nil)
             }
             if !panel.models.isEmpty {
-                Picker(model.t("local_vision"), selection: $selected) {
-                    ForEach(panel.models, id: \.self) { Text($0).tag($0) }
-                }.labelsHidden().disabled(panel.attempt != nil)
+                XPChoice(label: model.t("local_vision"), selection: $selected, choices: panel.models) { $0 }
+                    .disabled(panel.attempt != nil).accessibilityIdentifier("vision-model-picker")
             }
             if let message = panel.message { Text(model.t(message)).font(.caption).foregroundStyle(.secondary) }
             HStack {
@@ -42,7 +41,7 @@ struct VisionPanel: View {
                     Button(model.t("cancel")) { panel.attempt = nil }
                 } else {
                     Button { panel.attempt = UUID() } label: { Label(model.t("analyze_media"), systemImage: "viewfinder") }
-                        .disabled(panel.discovering || !panel.models.contains(selected)).accessibilityIdentifier("vision-analyze")
+                        .buttonStyle(XPButtonStyle()).disabled(panel.discovering || !panel.models.contains(selected)).accessibilityIdentifier("vision-analyze")
                 }
             }
             let tags = model.tags(for: item)
@@ -51,7 +50,7 @@ struct VisionPanel: View {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 78))], alignment: .leading, spacing: 5) {
                     ForEach(tags, id: \.self) { tag in
                         Button(tag) { model.search = tag; model.closePreview(document) }
-                            .buttonStyle(.bordered).lineLimit(2).help(model.visionLabels[item.id]?.model ?? tag)
+                            .buttonStyle(XPButtonStyle()).lineLimit(2).help(model.visionLabels[item.id]?.model ?? tag)
                             .accessibilityIdentifier("vision-tag")
                     }
                 }

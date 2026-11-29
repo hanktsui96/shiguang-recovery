@@ -456,34 +456,17 @@ final class AppModel: ObservableObject {
         if let id = selectedDiskID { UserDefaults.standard.set(id, forKey: "preferredSourceID") }
     }
 
-    func chooseImage() {
-        let panel = NSOpenPanel()
-        panel.title = t("image")
-        panel.canChooseDirectories = false
-        panel.canChooseFiles = true
-        panel.allowsMultipleSelection = false
-        if panel.runModal() == .OK, let url = panel.url {
-            do {
-                let image = try RecoverySource.image(url)
-                _ = try image.checkedImageURL()
-                if let workspace { workspace.choose(image) }
-                else { setDraftSource(image) }
-            } catch { self.error = error.localizedDescription }
-        }
+    func chooseImage(at url: URL) throws {
+        let image = try RecoverySource.image(url)
+        _ = try image.checkedImageURL()
+        if let workspace { workspace.choose(image) }
+        else { setDraftSource(image) }
     }
 
-    func chooseDestination() {
+    func chooseDestination(at url: URL) {
         guard !busy else { return }
-        let panel = NSOpenPanel()
-        panel.title = t("destination")
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.canCreateDirectories = false
-        panel.directoryURL = destination
-        if panel.runModal() == .OK, let url = panel.url {
-            destination = url.resolvingSymlinksInPath()
-            UserDefaults.standard.set(destination.path, forKey: "destination")
-        }
+        destination = url.resolvingSymlinksInPath()
+        UserDefaults.standard.set(destination.path, forKey: "destination")
     }
 
     func start() {
@@ -749,18 +732,6 @@ final class AppModel: ObservableObject {
         lastCatalogSignature = nil
         lastComparisonStamp = nil
         section = .scan
-    }
-
-    func openExistingJob() {
-        guard !demoMode else { return }
-        let panel = NSOpenPanel()
-        panel.title = t("open_job")
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        if panel.runModal() == .OK, let url = panel.url {
-            do { try openExistingJob(at: url) }
-            catch { self.error = error.localizedDescription }
-        }
     }
 
     private func validatedJob(at folder: URL) throws -> RecoveryConfig {

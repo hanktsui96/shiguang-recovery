@@ -7,11 +7,15 @@ struct MediaDetails {
     var dateSource: String?
     var pixels: String?
     var seconds: Double?
+    var longSide: Int?
 
     init(photo: PhotoFacts? = nil, video: VideoFacts? = nil) {
         date = photo?.date ?? video?.date
         dateSource = photo?.dateSource ?? video?.dateSource
-        if let photo, photo.width > 0, photo.height > 0 { pixels = "\(photo.width) × \(photo.height)" }
+        if let photo, photo.width > 0, photo.height > 0 {
+            pixels = "\(photo.width) × \(photo.height)"
+            longSide = max(photo.width, photo.height)
+        }
     }
 
     var dateLabel: String {

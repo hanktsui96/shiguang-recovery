@@ -211,7 +211,8 @@ private struct SummerDesktop: View {
                         Button { story.startMenuOpen = false; story.openAlbum() } label: { Label(t("summer_album"), systemImage: "folder.fill") }
                             .disabled(story.stage != .desktop)
                         Button { story.startMenuOpen = false; finish() } label: { Label(t("summer_skip"), systemImage: "forward.end.fill") }
-                    }.buttonStyle(.plain).foregroundStyle(xpInk).padding(15)
+                    }.buttonStyle(.plain).foregroundStyle(xpInk).padding(12)
+                        .background(xpCream).xpWindowBorder().presentationBackground(xpCream)
                 }
             if story.stage != .desktop {
                 Label(title, systemImage: "folder.fill").lineLimit(1).font(.system(size: 12, weight: .medium))
@@ -235,8 +236,7 @@ private struct SummerDesktop: View {
                         .overlay(RoundedRectangle(cornerRadius: 2).stroke(.white.opacity(0.8))) }
                         .buttonStyle(.plain).help(t("summer_back")).accessibilityLabel(t("summer_back"))
                 }
-            }.padding(.horizontal, 8).frame(height: 34).foregroundStyle(.white)
-                .background(LinearGradient(colors: [.blue, xpBlue, .blue], startPoint: .top, endPoint: .bottom))
+            }.padding(.horizontal, 8).frame(height: 34).foregroundStyle(.white).background(xpTitleGradient)
             Group {
                 if let photo = story.preview { photograph(photo, found: false) }
                 else {
