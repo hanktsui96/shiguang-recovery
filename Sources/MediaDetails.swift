@@ -27,7 +27,7 @@ struct MediaDetails {
     // Inspect the recovered original only. A converted preview has its own date,
     // dimensions and duration and must never supply the file's information.
     static func read(_ item: RecoveredMedia, photo: PhotoFacts?, video: VideoFacts?) async -> MediaDetails {
-        guard !Task.isCancelled, TransportPreview.isCurrent(item) else { return MediaDetails() }
+        guard !Task.isCancelled, item.isCurrentFile else { return MediaDetails() }
         if item.kind == .photo { return MediaDetails(photo: photo ?? PhotoCatalog.inspect(item)) }
         var details = MediaDetails(video: video)
         if video == nil { details = MediaDetails(video: await VideoCatalog.inspect(item)) }

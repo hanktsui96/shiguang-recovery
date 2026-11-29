@@ -710,10 +710,21 @@ private struct MediaTile: View {
                     if item.kind == .video { Image(systemName: "play.fill").font(.system(size: 11)).foregroundStyle(.white).padding(8).background(.black.opacity(0.65)).padding(5) }
                     if item.isBroken { Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(xpGold).padding(5).background(.white.opacity(0.9)).padding(5) }
                 }.aspectRatio(4/3, contentMode: .fit).clipped().padding(4).background(.white).overlay(Rectangle().stroke(xpEdge.opacity(0.55))).shadow(color: .black.opacity(0.12), radius: 0, x: 2, y: 2)
-            }.buttonStyle(.plain).help(model.t("tip_preview")).accessibilityLabel(item.name).accessibilityIdentifier("media-tile")
+            }.buttonStyle(.plain)
+                .overlay {
+                    MediaFileHandle(file: { item }, toolTip: model.t("tip_preview") + "\n" + model.t("drag_to_copy"),
+                                    onClick: { model.openMedia(item) }).accessibilityHidden(true)
+                }
+                .accessibilityLabel(item.name).accessibilityIdentifier("media-tile")
+                .accessibilityAction(named: Text(model.t("copy_file"))) { MediaTransfer.copyFile(item) }
             HStack(spacing: 6) {
                 Image(systemName: statusIcon).foregroundStyle(status == "existing" ? xpGreen : xpBlue).help(tooltip).accessibilityLabel(model.t(status == "error" ? "error" : status))
                 Text(item.name).lineLimit(1).truncationMode(.middle)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .overlay {
+                        MediaFileHandle(file: { item }, toolTip: model.t("drag_to_copy") + " · ⌘C", highlightsFocus: true)
+                            .accessibilityHidden(true)
+                    }
                 if model.favorites.contains(item.id) { Image(systemName: "star.fill").foregroundStyle(xpGold).accessibilityHidden(true) }
             }.font(.custom(model.language.fontName, size: 12))
             HStack { Text(model.mediaDate(for: item) ?? item.url.pathExtension.uppercased()); Spacer(); Text(formattedBytes(item.size)) }.font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary).help(model.t("tip_media_date"))
@@ -722,6 +733,7 @@ private struct MediaTile: View {
         .onDisappear { preview.clear() }
         .contextMenu {
             Button(model.t("files")) { model.openMedia(item) }
+            Button { MediaTransfer.copyFile(item) } label: { Label(model.t("copy_file"), systemImage: "doc.on.doc") }
             if item.kind == .photo || item.kind == .video {
                 Button(model.t(model.favorites.contains(item.id) ? "favorite_remove" : "favorite_add")) { model.toggleFavorite(item) }
             }
@@ -850,9 +862,18 @@ private struct MediaPreview: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
-                Image(systemName: item.kind == .video ? "film" : "photo")
-                Text(item.name).lineLimit(1).truncationMode(.middle).accessibilityIdentifier("browser-filename")
+                HStack(spacing: 8) {
+                    Image(systemName: item.kind == .video ? "film" : "photo")
+                    Text(item.name).lineLimit(1).truncationMode(.middle).accessibilityIdentifier("browser-filename")
+                }
+                .overlay {
+                    MediaFileHandle(file: { model.previewItem }, toolTip: model.t("drag_to_copy"), previewShortcut: true)
+                        .accessibilityHidden(true)
+                }
                 Spacer()
+                Button { if let current = model.previewItem { MediaTransfer.copyFile(current) } } label: {
+                    Image(systemName: "doc.on.doc").frame(width: 24, height: 22)
+                }.help(model.t("copy_file") + " (⌘C)").accessibilityLabel(model.t("copy_file")).accessibilityIdentifier("browser-copy")
                 let favorite = model.favorites.contains(item.id)
                 Button { model.toggleFavorite(item) } label: {
                     Image(systemName: favorite ? "star.fill" : "star").foregroundStyle(favorite ? Color.yellow : .white)
@@ -884,6 +905,11 @@ private struct MediaPreview: View {
                             .foregroundStyle(.white).help(model.t("tip_preview_unavailable"))
                     }
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .overlay {
+                        if item.kind == .photo {
+                            MediaFileHandle(file: { model.previewItem }, toolTip: model.t("drag_to_copy")).accessibilityHidden(true)
+                        }
+                    }
                 if session.showsInfo {
                     Divider()
                     MediaInspector(item: item, session: session).frame(width: 226)

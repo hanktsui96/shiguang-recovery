@@ -17,7 +17,7 @@ enum VideoDecoder {
 
     static func playableAsset(for item: RecoveredMedia) async throws -> AVURLAsset {
         try Task.checkCancellation()
-        guard TransportPreview.isCurrent(item) else { throw VideoPreviewError.changed }
+        guard item.isCurrentFile else { throw VideoPreviewError.changed }
         return try await nativeAsset(at: item.url)
     }
 

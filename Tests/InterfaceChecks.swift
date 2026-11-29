@@ -84,7 +84,7 @@ import Foundation
     }
     @MainActor static func main() async throws {
         let table = try JSONDecoder().decode(I18n.Table.self, from: Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1])))
-        let keys = ["start", "pause", "resume", "compare", "existing", "unmatched", "pending", "read_only", "scan", "files", "history", "scan_speed", "tip_scan_speed", "close", "preview_unavailable", "preview_excerpt", "preview_changed", "preview_needs_ffmpeg", "disk_access_help", "favorite_add", "favorite_remove", "favorites_only", "previous_media", "next_media", "file_info", "capture_date", "modified_date"]
+        let keys = ["start", "pause", "resume", "compare", "existing", "unmatched", "pending", "read_only", "scan", "files", "history", "scan_speed", "tip_scan_speed", "close", "preview_unavailable", "preview_excerpt", "preview_changed", "preview_needs_ffmpeg", "disk_access_help", "favorite_add", "favorite_remove", "favorites_only", "previous_media", "next_media", "file_info", "capture_date", "modified_date", "copy_file", "drag_to_copy"]
         for language in InterfaceLanguage.allCases {
             for key in keys {
                 let value = I18n.text(key, language: language, table: table)

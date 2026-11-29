@@ -612,6 +612,17 @@ struct RecoveredMedia: Identifiable, Hashable {
     var isBroken: Bool
     var id: String { url.path }
     var name: String { url.lastPathComponent }
+
+    func matchesFile(_ info: stat) -> Bool {
+        let timestamp = Double(info.st_mtimespec.tv_sec) + Double(info.st_mtimespec.tv_nsec) / 1_000_000_000
+        return (info.st_mode & S_IFMT) == S_IFREG && info.st_size == size &&
+            abs(timestamp - modified.timeIntervalSince1970) < 0.002
+    }
+
+    var isCurrentFile: Bool {
+        var info = stat()
+        return url.isFileURL && lstat(url.path, &info) == 0 && matchesFile(info)
+    }
 }
 
 struct MediaIndex: Equatable {

@@ -14,6 +14,8 @@ Classification, date sorting and search run in the background. Search input is d
 
 The grid loads more near the bottom. Previous/next buttons or arrow keys browse the filtered order captured when a file is opened. Stars are stored locally per job and can filter the grid. The information panel separates embedded media dates from file modification time and shows dimensions and duration when readable.
 
+Drag a Files thumbnail, preview photo or preview title filename to Finder or an input that accepts attachments. Click a grid filename or open a preview, press ⌘C, then ⌘V at the destination; the preview toolbar also has a copy button. Transfers use the recovered original, and dragging allows copying only. The destination must support file or image paste.
+
 Opening a recovery job uses the Windows XP-style main window, retaining the top menus, toolbar and Scan / Files / History sidebar. Open a photo or video from Files to browse, star it or view information. The Guangzhou home opening remains on first launch.
 
 Use `open -n "拾光恢復.app" --args --browse-results "/path/to/job"` to open an existing job without automatically starting or resuming a scan. Missing date metadata is read into memory without rewriting the job’s date indexes through this entry point.

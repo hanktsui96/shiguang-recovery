@@ -3,6 +3,8 @@ import Foundation
 import AVFoundation
 import CryptoKit
 import ImageIO
+import AppKit
+import UniformTypeIdentifiers
 
 @main enum MediaChecks {
     static func item(_ url: URL, kind: MediaKind) throws -> RecoveredMedia {
@@ -15,6 +17,44 @@ import ImageIO
         var hash = SHA256()
         while let data = try file.read(upToCount: 1_048_576), !data.isEmpty { hash.update(data: data) }
         return hash.finalize()
+    }
+
+    @MainActor static func checkTransfer(photo: RecoveredMedia, video: RecoveredMedia, folder: URL) throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let photoURL = folder.appendingPathComponent("荔灣 #1 %.jpg")
+        try FileManager.default.copyItem(at: photo.url, to: photoURL)
+        let picture = try item(photoURL, kind: .photo)
+        func attachedFile() -> URL? {
+            let urls = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]
+            return urls?.count == 1 ? urls?.first?.standardizedFileURL : nil
+        }
+        precondition(MediaTransfer.copy(picture, to: board) && attachedFile() == photoURL.standardizedFileURL)
+        let jpegType = NSPasteboard.PasteboardType(UTType.jpeg.identifier)
+        let original = try Data(contentsOf: photoURL)
+        precondition(board.pasteboardItems?.count == 1 && board.data(forType: jpegType) == original)
+        let initial = board.changeCount
+        var stale = picture; stale.size += 1
+        precondition(!MediaTransfer.copy(stale, to: board))
+        let link = folder.appendingPathComponent("linked-photo.jpg")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: photoURL)
+        var linked = picture; linked.url = link
+        precondition(!MediaTransfer.copy(linked, to: board))
+        linked.url = folder.appendingPathComponent("missing.jpg")
+        precondition(!MediaTransfer.copy(linked, to: board) && board.changeCount == initial)
+        for media in [picture, video] {
+            let payload = MediaTransfer.pasteboardItem(for: media, includeImage: false)
+            precondition(payload?.types == [.fileURL])
+            board.clearContents()
+            precondition(board.writeObjects([payload!]) && attachedFile() == media.url.standardizedFileURL)
+        }
+        precondition(MediaTransfer.copy(video, to: board) && attachedFile() == video.url.standardizedFileURL)
+        precondition(board.pasteboardItems?.first?.types == [.fileURL])
+        let copied = folder.appendingPathComponent("attachment.mp4")
+        try FileManager.default.copyItem(at: attachedFile()!, to: copied)
+        let expected = try digest(video.url), received = try digest(copied)
+        precondition(expected == received && video.isCurrentFile && picture.isCurrentFile)
+        print("PASS: single original file attachment for drag and paste, exact original JPEG bytes for image-only paste, intact video, stale and missing files preserve the clipboard")
     }
     static func checkVideo(_ media: RecoveredMedia) async throws {
         let asset = try await VideoDecoder.playableAsset(for: media)
@@ -151,6 +191,7 @@ import ImageIO
         var linked = photo; linked.url = link
         precondition(PhotoDecoder.thumbnail(for: linked, maxPixelSize: 120) == nil)
         let video = try item(folder.appendingPathComponent("sample.mp4"), kind: .video)
+        try await checkTransfer(photo: photo, video: video, folder: temporary)
         try await checkVideo(video)
         let videoInfo = await MediaDetails.read(video, photo: nil, video: nil)
         precondition(videoInfo.date == "2015-12-31" && videoInfo.pixels == "320 × 240" && videoInfo.duration != nil)

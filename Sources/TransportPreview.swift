@@ -29,17 +29,6 @@ final class TransportPreview {
     }
     deinit { try? FileManager.default.removeItem(at: folder) }
 
-    private static func matches(_ info: stat, _ item: RecoveredMedia) -> Bool {
-        let modified = Double(info.st_mtimespec.tv_sec) + Double(info.st_mtimespec.tv_nsec) / 1_000_000_000
-        return (info.st_mode & S_IFMT) == S_IFREG && info.st_size == item.size &&
-            abs(modified - item.modified.timeIntervalSince1970) < 0.002
-    }
-
-    static func isCurrent(_ item: RecoveredMedia) -> Bool {
-        var info = stat()
-        return lstat(item.url.path, &info) == 0 && matches(info, item)
-    }
-
     // Bound the bytes that a decoder can inspect, including while probing malformed streams.
     // An open descriptor also prevents a symlink swap from redirecting the read.
     private static func copyPrefix(of item: RecoveredMedia, to url: URL, limit: Int) throws {
@@ -48,7 +37,7 @@ final class TransportPreview {
         let input = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         defer { try? input.close() }
         var initial = stat()
-        guard fstat(fd, &initial) == 0, matches(initial, item) else { throw VideoPreviewError.changed }
+        guard fstat(fd, &initial) == 0, item.matchesFile(initial) else { throw VideoPreviewError.changed }
         let outputFD = open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
         guard outputFD >= 0 else { throw VideoPreviewError.unreadable }
         let output = FileHandle(fileDescriptor: outputFD, closeOnDealloc: true)
@@ -62,7 +51,7 @@ final class TransportPreview {
         }
         var current = stat()
         guard lstat(item.url.path, &current) == 0, initial.st_dev == current.st_dev,
-              initial.st_ino == current.st_ino, matches(current, item) else { throw VideoPreviewError.changed }
+              initial.st_ino == current.st_ino, item.matchesFile(current) else { throw VideoPreviewError.changed }
     }
 
     private static func convert(with decoder: URL, input: URL, output: URL, options: [String], timeout: Duration) async throws -> Bool {
@@ -97,7 +86,7 @@ final class TransportPreview {
 
     static func render(_ item: RecoveredMedia, as output: Output) async throws -> TransportPreview {
         try Task.checkCancellation()
-        guard isCurrent(item) else { throw VideoPreviewError.changed }
+        guard item.isCurrentFile else { throw VideoPreviewError.changed }
         guard let decoder = decoderURL else { throw VideoPreviewError.decoderMissing }
         let isClip: Bool
         let options: [String]
@@ -119,11 +108,11 @@ final class TransportPreview {
         try copyPrefix(of: item, to: input, limit: (isClip ? 32 : 8) * 1024 * 1024)
         let audio = isClip ? ["-map", "0:a:0?", "-c:a", "aac", "-ac", "2", "-b:a", "128k"] : []
         var converted = try await convert(with: decoder, input: input, output: preview.url, options: audio + options, timeout: .seconds(isClip ? 30 : 8))
-        if !converted && isClip && isCurrent(item) {
+        if !converted && isClip && item.isCurrentFile {
             // A damaged audio track can still accompany decodable video.
             converted = try await convert(with: decoder, input: input, output: preview.url, options: ["-an"] + options, timeout: .seconds(30))
         }
-        guard isCurrent(item) else { throw VideoPreviewError.changed }
+        guard item.isCurrentFile else { throw VideoPreviewError.changed }
         guard converted else { throw VideoPreviewError.unreadable }
         return preview
     }
