@@ -31,7 +31,7 @@ cp Localizations/messages.json "$app/Contents/Resources/Localizations/"
 disk_access=(-import-objc-header Sources/DiskAccessTransport.h Sources/DiskAccess.swift build/DiskAccessTransport.o)
 /usr/bin/swiftc -O -swift-version 5 -target arm64-apple-macosx14.0 "${disk_access[@]}" Sources/Core.swift Sources/Worker.swift -o "$app/Contents/MacOS/RecoveryWorker"
 /usr/bin/clang -O2 -Wall -Wextra -target arm64-apple-macosx14.0 Sources/ExtentMap.c -o "$app/Contents/MacOS/ExtentMap"
-/usr/bin/swiftc -O -swift-version 5 -target arm64-apple-macosx14.0 -parse-as-library "${disk_access[@]}" Sources/Core.swift Sources/Comparison.swift Sources/PhotoDecoder.swift Sources/TransportPreview.swift Sources/VideoDecoder.swift Sources/PhotoCatalog.swift Sources/VideoCatalog.swift Sources/ResultsProjection.swift Sources/AsyncWorkLimiter.swift Sources/Localization.swift Sources/RecoveryWorkspace.swift Sources/AppModel.swift Sources/OpeningStory.swift Sources/OpeningView.swift Sources/App.swift -o "$app/Contents/MacOS/ShiguangRecovery"
+/usr/bin/swiftc -O -swift-version 5 -target arm64-apple-macosx14.0 -parse-as-library "${disk_access[@]}" Sources/Core.swift Sources/Comparison.swift Sources/PhotoDecoder.swift Sources/TransportPreview.swift Sources/VideoDecoder.swift Sources/MediaDetails.swift Sources/PhotoCatalog.swift Sources/VideoCatalog.swift Sources/ResultsProjection.swift Sources/AsyncWorkLimiter.swift Sources/Localization.swift Sources/RecoveryWorkspace.swift Sources/AppModel.swift Sources/OpeningStory.swift Sources/OpeningView.swift Sources/App.swift -o "$app/Contents/MacOS/ShiguangRecovery"
 /usr/bin/swift Scripts/MakeIcon.swift "$app/Contents/Resources/AppIcon.icns"
 cp Info.plist "$app/Contents/Info.plist"
 signing_identity="${SHIGUANG_SIGNING_IDENTITY:--}"

@@ -13,6 +13,7 @@ struct ResultsFilter: Equatable {
     var oldestFirst: Bool
     var photosAllowed: Bool
     var videosAllowed: Bool
+    var favorites: Set<String>? = nil
 }
 
 struct ResultsProjection {
@@ -21,6 +22,21 @@ struct ResultsProjection {
     var unmatched = 0
     var pending = 0
     var years: [Int] = []
+    var previewOffsets: [Int] = []
+    var previewPositions: [String: Int] = [:]
+}
+
+// A browser keeps the displayed order from the moment a file was opened. A live
+// scan or a date-index update can refresh the grid without moving the current file.
+struct MediaBrowserCursor {
+    let items: [RecoveredMedia]
+    var offsets: [Int]
+    var position: Int
+    let favoritesOnly: Bool
+    let openedID: String
+    var current: RecoveredMedia { items[offsets[position]] }
+    var hasPrevious: Bool { position > 0 }
+    var hasNext: Bool { position + 1 < offsets.count }
 }
 
 // A scan-speed tick must never walk the media library. Classification and date
@@ -28,6 +44,7 @@ struct ResultsProjection {
 actor ResultsEngine {
     private struct Row {
         let item: RecoveredMedia
+        let id: String
         let status: String
         let name: String
         let date: String?
@@ -54,7 +71,7 @@ actor ResultsEngine {
                     let videoFacts = video?.valid(for: item) == true ? video : nil
                     let date = item.kind == .video ? videoFacts?.date : facts?.date
                     let year = item.kind == .video ? videoFacts?.year : facts?.year
-                    next.append(Row(item: item, status: status, name: item.name, date: date, year: year))
+                    next.append(Row(item: item, id: id, status: status, name: item.name, date: date, year: year))
                 }
                 try Task.checkCancellation()
                 rows = next; orderedMedia.removeAll(); revision = requested
@@ -76,6 +93,7 @@ actor ResultsEngine {
                 let item = row.item
                 guard (filter.media == .all || item.kind == filter.media),
                       (!filter.hideThumbnails || !item.isThumbnail) else { continue }
+                if let favorites = filter.favorites, !favorites.contains(row.id) { continue }
                 switch row.status {
                 case "existing": result.existing += 1
                 case "unmatched": result.unmatched += 1
@@ -97,6 +115,10 @@ actor ResultsEngine {
                 if let from = filter.fromYear, let to = filter.toYear {
                     if let year = row.year { if year < from || year > to { continue } }
                     else if !filter.includeUnknown { continue }
+                }
+                if item.kind == .photo || item.kind == .video {
+                    result.previewPositions[row.id] = result.previewOffsets.count
+                    result.previewOffsets.append(result.items.count)
                 }
                 result.items.append(item)
             }

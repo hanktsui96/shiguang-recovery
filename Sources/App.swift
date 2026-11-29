@@ -13,14 +13,46 @@ let xpGold = Color(red: 0.93, green: 0.65, blue: 0.20)
 
 @main
 struct ShiguangRecoveryApp: App {
-    @StateObject private var workspace = RecoveryWorkspace()
+    @StateObject private var workspace: RecoveryWorkspace
+    private let albumFolder: URL?
+    init() {
+        let args = CommandLine.arguments
+        let folder = args.firstIndex(of: "--browse-results").flatMap { args.indices.contains($0 + 1) ? URL(fileURLWithPath: args[$0 + 1], isDirectory: true) : nil }
+        albumFolder = folder
+        _workspace = StateObject(wrappedValue: folder == nil ? RecoveryWorkspace() : RecoveryWorkspace(model: AppModel(emptyWorkspace: true, albumOnly: true)))
+    }
     var body: some Scene {
         WindowGroup {
-            RecoveryWindow(model: workspace.current).environmentObject(workspace)
+            if let albumFolder { AlbumWindow(model: workspace.current, folder: albumFolder) }
+            else { RecoveryWindow(model: workspace.current).environmentObject(workspace) }
         }
         .defaultSize(width: 1180, height: 810)
         .windowStyle(.hiddenTitleBar)
-        .commands { RecoveryCommands(model: workspace.current) }
+        .commands {
+            if albumFolder == nil { RecoveryCommands(model: workspace.current) }
+            else { CommandGroup(replacing: .newItem) {} }
+        }
+    }
+}
+
+private struct AlbumWindow: View {
+    @ObservedObject var model: AppModel
+    let folder: URL
+    var body: some View {
+        ResultsView(showsProgress: false)
+            .modifier(MediaBrowserSheet()).environmentObject(model)
+            .environment(\.layoutDirection, model.language.isRTL ? .rightToLeft : .leftToRight)
+            .font(.custom(model.language.fontName, size: 14)).foregroundStyle(xpInk)
+            .preferredColorScheme(.light).tint(xpBlue)
+            .frame(minWidth: 720, minHeight: 480)
+            .navigationTitle("拾光恢復 · " + (model.job?.source.name ?? model.t("files")))
+            .task(id: folder) {
+                do { try await model.browseAlbum(at: folder) }
+                catch { if !Task.isCancelled { model.error = error.localizedDescription } }
+            }
+            .alert(model.t("open_job"), isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {
+                Button(model.t("ok")) { model.error = nil }
+            } message: { Text(model.error ?? "") }
     }
 }
 
@@ -135,9 +167,7 @@ private struct RootView: View {
         .overlay(Rectangle().stroke(xpBlue, lineWidth: 2))
         .environment(\.layoutDirection, model.language.isRTL ? .rightToLeft : .leftToRight)
         .onReceive(timer) { _ in workspace.poll() }
-        .sheet(item: $model.previewItem) { item in
-            MediaPreview(item: item).environmentObject(model)
-        }
+        .modifier(MediaBrowserSheet())
         .alert(model.t(RawDiskAccessDenied.matches(model.error ?? "") ? "permissions" : "title"), isPresented: Binding(get: { model.error != nil }, set: { if !$0 { model.error = nil } })) {
             if RawDiskAccessDenied.matches(model.error ?? "") {
                 Button(model.t("permissions"), action: openPermissions)
@@ -307,7 +337,7 @@ private struct FilterRow: View {
         switch filter { case .exclude: return c.unmatched + c.pending; case .all: return c.existing + c.unmatched + c.pending; case .existing: return c.existing; case .unmatched: return c.unmatched; case .pending: return c.pending }
     }
     var body: some View {
-        Button { model.existingFilter = filter; model.limit = 120 } label: {
+        Button { model.existingFilter = filter } label: {
             HStack(spacing: 8) {
                 Image(systemName: icon).frame(width: 20).foregroundStyle(filter == .existing ? xpGreen : xpBlue)
                 Text(model.t(filter.key)).lineLimit(1).minimumScaleFactor(0.85)
@@ -481,17 +511,29 @@ private struct ProgressStrip: View {
     private func progress(_ c: ComparisonSnapshot) -> String { let (a,b) = counts(c); return "\(a.formatted()) / \(b.formatted())" }
 }
 
+private struct GalleryPageBoundary: PreferenceKey {
+    static let defaultValue: Int? = nil
+    static func reduce(value: inout Int?, nextValue: () -> Int?) { value = nextValue() ?? value }
+}
+
 private struct ResultsView: View {
     @EnvironmentObject var model: AppModel
+    var showsProgress = true
     var body: some View {
         VStack(spacing: 0) {
-            if model.job != nil { ProgressStrip() }
+            if showsProgress && model.job != nil { ProgressStrip() }
             HStack(spacing: 8) {
                 ForEach([MediaKind.all, .photo, .video, .fragment], id: \.self) { kind in
-                    Button { model.mediaFilter = kind; model.limit = 120 } label: {
+                    Button { model.mediaFilter = kind } label: {
                         Image(systemName: kind == .all ? "square.grid.2x2" : kind == .photo ? "photo" : kind == .video ? "film" : "puzzlepiece.extension").frame(width: 20, height: 18)
                     }.buttonStyle(XPButtonStyle(selected: model.mediaFilter == kind)).help(model.t(kind == .all ? "all" : kind == .photo ? "photo" : kind == .video ? "video" : "fragments")).accessibilityLabel(model.t(kind == .all ? "all" : kind == .photo ? "photo" : kind == .video ? "video" : "fragments"))
                 }
+                Button { model.favoritesOnly.toggle() } label: {
+                    Image(systemName: model.favoritesOnly ? "star.fill" : "star").frame(width: 20, height: 18)
+                        .foregroundStyle(model.favoritesOnly ? xpGold : xpInk)
+                }.buttonStyle(XPButtonStyle(selected: model.favoritesOnly))
+                    .help(model.t("favorites_only")).accessibilityLabel(model.t("favorites_only"))
+                    .accessibilityAddTraits(model.favoritesOnly ? .isSelected : []).accessibilityIdentifier("gallery-favorites")
                 Spacer()
                 MediaYearMenu()
                 HStack(spacing: 6) {
@@ -501,18 +543,32 @@ private struct ResultsView: View {
             }.padding(13).background(xpCream.opacity(0.6))
             if model.filteredItems.isEmpty {
                 VStack(spacing: 16) {
-                    Image(systemName: model.indexing || model.resultsUpdating ? "hourglass" : "photo.on.rectangle.angled").font(.system(size: 50, weight: .light)).foregroundStyle(xpBlue.opacity(0.55))
+                    Image(systemName: model.indexing || model.resultsUpdating ? "hourglass" : model.favoritesOnly ? "star" : "photo.on.rectangle.angled").font(.system(size: 50, weight: .light)).foregroundStyle(xpBlue.opacity(0.55))
                     Text(model.t(model.indexing || model.resultsUpdating ? "indexing" : "empty")).foregroundStyle(.secondary)
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                ScrollView {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 156), spacing: 18)], spacing: 20) {
-                        ForEach(model.filteredItems.prefix(model.limit)) { item in MediaTile(item: item) }
-                    }.padding(18)
-                    if model.filteredItems.count > model.limit {
-                        Button { model.limit += 120 } label: { Label(model.t("more"), systemImage: "plus") }.buttonStyle(XPButtonStyle()).padding(.bottom, 22)
+                GeometryReader { viewport in
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 156), spacing: 18)], spacing: 20) {
+                                ForEach(model.filteredItems.prefix(model.limit)) { item in MediaTile(item: item) }
+                            }.padding(18)
+                            if !model.resultsUpdating && model.filteredItems.count > model.limit {
+                                let boundary = model.limit
+                                GeometryReader { edge in
+                                    let remaining = edge.frame(in: .named("gallery-viewport")).minY - viewport.size.height
+                                    Color.clear.preference(key: GalleryPageBoundary.self, value: remaining < 240 ? boundary : nil)
+                                }.frame(height: 1).accessibilityHidden(true)
+                            }
+                        }.coordinateSpace(name: "gallery-viewport").background(.white).accessibilityIdentifier("media-grid")
+                        .onPreferenceChange(GalleryPageBoundary.self) { boundary in
+                            if let boundary { model.loadNextPage(after: boundary) }
+                        }
+                        .onChange(of: model.galleryAnchor) { _, id in
+                            if let id { proxy.scrollTo(id, anchor: .center) }
+                        }
                     }
-                }.background(.white)
+                }
             }
         }
     }
@@ -522,7 +578,7 @@ private struct MediaYearMenu: View {
     @EnvironmentObject var model: AppModel
     var body: some View {
         Menu {
-            Button(model.t("all_years")) { model.clearYearFilter(); model.limit = 120 }
+            Button(model.t("all_years")) { model.clearYearFilter() }
             Button(model.t("year_range")) { model.yearRangeEditor = true }
             ForEach(model.mediaYears, id: \.self) { year in
                 Button(String(year)) { model.selectYear(year) }
@@ -682,10 +738,11 @@ private struct MediaTile: View {
                     if item.kind == .video { Image(systemName: "play.fill").font(.system(size: 11)).foregroundStyle(.white).padding(8).background(.black.opacity(0.65)).padding(5) }
                     if item.isBroken { Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(xpGold).padding(5).background(.white.opacity(0.9)).padding(5) }
                 }.aspectRatio(4/3, contentMode: .fit).clipped().padding(4).background(.white).overlay(Rectangle().stroke(xpEdge.opacity(0.55))).shadow(color: .black.opacity(0.12), radius: 0, x: 2, y: 2)
-            }.buttonStyle(.plain).help(model.t("tip_preview"))
+            }.buttonStyle(.plain).help(model.t("tip_preview")).accessibilityLabel(item.name).accessibilityIdentifier("media-tile")
             HStack(spacing: 6) {
                 Image(systemName: statusIcon).foregroundStyle(status == "existing" ? xpGreen : xpBlue).help(tooltip).accessibilityLabel(model.t(status == "error" ? "error" : status))
                 Text(item.name).lineLimit(1).truncationMode(.middle)
+                if model.favorites.contains(item.id) { Image(systemName: "star.fill").foregroundStyle(xpGold).accessibilityHidden(true) }
             }.font(.custom(model.language.fontName, size: 12))
             HStack { Text(model.mediaDate(for: item) ?? item.url.pathExtension.uppercased()); Spacer(); Text(formattedBytes(item.size)) }.font(.system(size: 10, design: .monospaced)).foregroundStyle(.secondary).help(model.t("tip_media_date"))
         }
@@ -693,6 +750,9 @@ private struct MediaTile: View {
         .onDisappear { preview.clear() }
         .contextMenu {
             Button(model.t("files")) { model.openMedia(item) }
+            if item.kind == .photo || item.kind == .video {
+                Button(model.t(model.favorites.contains(item.id) ? "favorite_remove" : "favorite_add")) { model.toggleFavorite(item) }
+            }
             Button(model.t("reveal")) { NSWorkspace.shared.activateFileViewerSelecting([item.url]) }
             if let original = model.match(for: item)?.original, status == "existing", !original.isEmpty {
                 Button(model.t("original_reveal")) { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: original)]) }
@@ -702,6 +762,8 @@ private struct MediaTile: View {
 }
 
 @MainActor private final class PreviewSession: ObservableObject {
+    @Published var showsInfo = false
+    @Published var inspection: (item: RecoveredMedia, details: MediaDetails)?
     @Published var image: NSImage?
     @Published var player: AVPlayer?
     @Published var loading = true
@@ -791,6 +853,24 @@ private struct NativeVideoPlayer: NSViewRepresentable {
     static func dismantleNSView(_ view: AVPlayerView, coordinator: ()) { view.player = nil }
 }
 
+private struct MediaBrowserSheet: ViewModifier {
+    @EnvironmentObject var model: AppModel
+    func body(content: Content) -> some View {
+        content
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in model.refreshFavorites() }
+            .sheet(isPresented: Binding(get: { model.browser != nil }, set: { if !$0 { model.closePreview() } })) {
+                MediaBrowserContent().environmentObject(model).foregroundStyle(xpInk).preferredColorScheme(.light)
+            }
+    }
+}
+
+private struct MediaBrowserContent: View {
+    @EnvironmentObject var model: AppModel
+    var body: some View {
+        if let item = model.previewItem { MediaPreview(item: item) }
+    }
+}
+
 private struct MediaPreview: View {
     @EnvironmentObject var model: AppModel
     let item: RecoveredMedia
@@ -799,41 +879,107 @@ private struct MediaPreview: View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
                 Image(systemName: item.kind == .video ? "film" : "photo")
-                Text(item.name).lineLimit(1).truncationMode(.middle)
+                Text(item.name).lineLimit(1).truncationMode(.middle).accessibilityIdentifier("browser-filename")
                 Spacer()
+                let favorite = model.favorites.contains(item.id)
+                Button { model.toggleFavorite(item) } label: {
+                    Image(systemName: favorite ? "star.fill" : "star").foregroundStyle(favorite ? Color.yellow : .white)
+                        .frame(width: 24, height: 22)
+                }.help(model.t(favorite ? "favorite_remove" : "favorite_add"))
+                    .accessibilityLabel(model.t(favorite ? "favorite_remove" : "favorite_add")).accessibilityIdentifier("browser-favorite")
+                Button { session.showsInfo.toggle() } label: {
+                    Image(systemName: session.showsInfo ? "info.circle.fill" : "info.circle").frame(width: 24, height: 22)
+                }.help(model.t("file_info")).accessibilityLabel(model.t("file_info")).accessibilityIdentifier("browser-info")
                 Button { NSWorkspace.shared.open(item.url) } label: { Image(systemName: "arrow.up.forward.app") }
                     .help(model.t("open_external")).accessibilityLabel(model.t("open_external"))
                 Button { NSWorkspace.shared.activateFileViewerSelecting([item.url]) } label: { Image(systemName: "folder") }
                     .help(model.t("reveal")).accessibilityLabel(model.t("reveal"))
-                Button { model.previewItem = nil } label: { Image(systemName: "xmark") }
+                Button { model.closePreview() } label: { Image(systemName: "xmark") }
                     .keyboardShortcut(.cancelAction).help(model.t("close")).accessibilityLabel(model.t("close"))
+                    .accessibilityIdentifier("browser-close")
             }.buttonStyle(.plain).font(.system(size: 14)).foregroundStyle(.white)
                 .padding(14).background(LinearGradient(colors: [xpBlue, Color(red: 0.19, green: 0.46, blue: 0.90)], startPoint: .top, endPoint: .bottom))
-            ZStack {
-                Color.black
-                if session.failureKey == nil {
-                    if let player = session.player { NativeVideoPlayer(player: player) }
-                    if let image = session.image { Image(nsImage: image).resizable().scaledToFit().padding(8) }
-                }
-                if session.loading { ProgressView().controlSize(.large).tint(.white) }
-                if let failureKey = session.failureKey {
-                    Label(model.t(failureKey), systemImage: "exclamationmark.triangle")
-                        .foregroundStyle(.white).help(model.t("tip_preview_unavailable"))
+            HStack(spacing: 0) {
+                ZStack {
+                    Color.black
+                    if session.failureKey == nil {
+                        if let player = session.player { NativeVideoPlayer(player: player) }
+                        if let image = session.image { Image(nsImage: image).resizable().scaledToFit().padding(8) }
+                    }
+                    if session.loading { ProgressView().controlSize(.large).tint(.white) }
+                    if let failureKey = session.failureKey {
+                        Label(model.t(failureKey), systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(.white).help(model.t("tip_preview_unavailable"))
+                    }
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                if session.showsInfo {
+                    Divider()
+                    MediaInspector(item: item, session: session).frame(width: 226)
                 }
             }
-            HStack {
-                Text(item.url.pathExtension.uppercased())
+            HStack(spacing: 12) {
+                Button { model.movePreview(by: -1) } label: { Image(systemName: "chevron.left").frame(width: 14) }
+                    .keyboardShortcut(.leftArrow, modifiers: []).disabled(model.browser?.hasPrevious != true)
+                    .opacity(model.browser?.hasPrevious == true ? 1 : 0.4)
+                    .help(model.t("previous_media")).accessibilityLabel(model.t("previous_media")).accessibilityIdentifier("browser-previous")
+                if let cursor = model.browser {
+                    Text("\(cursor.position + 1) / \(cursor.offsets.count)").monospacedDigit().accessibilityIdentifier("browser-position")
+                }
+                Button { model.movePreview(by: 1) } label: { Image(systemName: "chevron.right").frame(width: 14) }
+                    .keyboardShortcut(.rightArrow, modifiers: []).disabled(model.browser?.hasNext != true)
+                    .opacity(model.browser?.hasNext == true ? 1 : 0.4)
+                    .help(model.t("next_media")).accessibilityLabel(model.t("next_media")).accessibilityIdentifier("browser-next")
                 Spacer()
+                Text(item.url.pathExtension.uppercased())
                 if session.isExcerpt {
                     Label(model.t("preview_excerpt"), systemImage: "film")
                         .help(model.t("preview_excerpt") + " (≤ \(TransportPreview.clipSeconds) s)")
-                    Spacer()
                 }
                 Text(formattedBytes(item.size))
-            }.font(.system(size: 11, design: .monospaced)).padding(10).background(xpCream)
+            }.font(.system(size: 11, design: .monospaced)).buttonStyle(XPButtonStyle()).padding(10).background(xpCream)
         }.frame(width: 860, height: 620).overlay(Rectangle().stroke(xpBlue, lineWidth: 2))
             .task(id: item) { await session.load(item) }
             .onDisappear { session.stop() }
+    }
+}
+
+private struct MediaInspector: View {
+    @EnvironmentObject var model: AppModel
+    let item: RecoveredMedia
+    @ObservedObject var session: PreviewSession
+    private var photo: PhotoFacts? { model.photoCatalog.facts(for: item) }
+    private var video: VideoFacts? { model.videoCatalog.facts(for: item) }
+    private var details: MediaDetails {
+        if let inspection = session.inspection, inspection.item == item { return inspection.details }
+        return MediaDetails(photo: photo, video: video)
+    }
+    private func row(_ key: String, _ text: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(model.t(key)).font(.caption).foregroundStyle(.secondary)
+            Text(text).font(.system(size: 12)).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+    var body: some View {
+        let info = details
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                row(info.dateLabel, info.date ?? (session.inspection?.item == item || photo != nil || video != nil ? model.t("unknown_date") : "…"))
+                if item.modified != .distantPast {
+                    row("modified_date", item.modified.formatted(Date.FormatStyle(date: .abbreviated, time: .shortened, locale: Locale(identifier: model.language.rawValue))))
+                }
+                Divider()
+                row("file_format", item.url.pathExtension.uppercased())
+                row("file_size", formattedBytes(item.size))
+                if let pixels = info.pixels { row("dimensions", pixels) }
+                if let duration = info.duration { row("media_duration", duration) }
+                row("file_location", item.url.deletingLastPathComponent().path)
+            }.frame(maxWidth: .infinity, alignment: .leading).padding(15)
+        }.background(xpCream).accessibilityIdentifier("browser-inspector")
+            .task(id: item) {
+                let value = await MediaDetails.read(item, photo: photo, video: video)
+                guard !Task.isCancelled else { return }
+                session.inspection = (item, value)
+            }
     }
 }
 

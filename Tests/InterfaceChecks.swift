@@ -1,8 +1,79 @@
 import Foundation
 @main enum InterfaceChecks {
+    @MainActor static func checkBrowser(_ defaults: UserDefaults) async throws {
+        let model = AppModel(openingDefaults: defaults, emptyWorkspace: true)
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let source = RecoverySource(imagePath: "/demo/album.img", imageSize: 4096)
+        let job = RecoveryConfig(id: UUID().uuidString, createdAt: Date(), ownerUID: getuid(), source: source, jobPath: folder.path, photos: true, videos: true, keepBroken: false)
+        model.job = job; model.mediaFilter = .all
+        let items = (0..<261).map { i in
+            let kind: MediaKind = i == 120 ? .fragment : i == 121 ? .video : .photo
+            return RecoveredMedia(url: folder.appendingPathComponent("recup_dir.1/f\(i).\(kind == .video ? "mp4" : "jpg")"),
+                                  size: 100, modified: Date(timeIntervalSince1970: 1000), kind: kind, isThumbnail: false, isBroken: false)
+        }
+        model.index = MediaIndex(items: items, bytes: 26100)
+        await model.waitForResults()
+        precondition(model.limit == 120)
+        model.loadNextPage(after: 120); model.loadNextPage(after: 120)
+        precondition(model.limit == 240, "Duplicate appearances must not advance two pages")
+        model.loadNextPage(after: 240); model.loadNextPage(after: 360)
+        precondition(model.limit == 360)
+        model.search = "f1"; await model.waitForResults()
+        precondition(model.limit == 120)
+        model.search = ""; await model.waitForResults()
+        model.openMedia(items[119]); model.movePreview(by: 1)
+        precondition(model.previewItem == items[121] && model.browser?.offsets.count == 260)
+        model.closePreview()
+        precondition(model.galleryAnchor == items[121].id && model.limit == 240)
+        model.openMedia(items[119])
+        model.index.items.reverse(); await model.waitForResults()
+        model.movePreview(by: 1)
+        precondition(model.previewItem == items[121], "Live reordering must not skip or repeat items in an open browser")
+        model.movePreview(by: -1); precondition(model.previewItem == items[119]); model.closePreview()
+        model.openMedia(items[0]); model.movePreview(by: 1)
+        precondition(model.previewItem == items[0] && model.browser?.hasNext == false); model.closePreview()
+        model.openMedia(items.last!); model.movePreview(by: -1)
+        precondition(model.previewItem == items.last && model.browser?.hasPrevious == false); model.closePreview()
+        model.toggleFavorite(items[119])
+        let other = AppModel(openingDefaults: defaults, emptyWorkspace: true)
+        other.job = job
+        precondition(other.favorites == [items[119].id])
+        model.toggleFavorite(items[0]); other.toggleFavorite(items[121])
+        model.refreshFavorites()
+        precondition(model.favorites == [items[0].id, items[119].id, items[121].id], "Independent windows must retain both additions")
+        model.favoritesOnly = true; model.mediaFilter = .video; await model.waitForResults()
+        precondition(model.filteredItems == [items[121]])
+        model.mediaFilter = .all; await model.waitForResults()
+        precondition(model.filteredItems == [items[121],items[119],items[0]])
+        model.openMedia(items[121]); model.toggleFavorite(items[121])
+        precondition(model.previewItem == items[119])
+        model.movePreview(by: 1); model.toggleFavorite(items[0])
+        precondition(model.previewItem == items[119])
+        model.toggleFavorite(items[119]); await model.waitForResults()
+        precondition(model.browser == nil && model.filteredItems.isEmpty)
+        other.refreshFavorites(); precondition(other.favorites.isEmpty)
+        model.toggleFavorite(items[0])
+        var different = job; different.id = UUID().uuidString; model.job = different
+        precondition(model.favorites.isEmpty && !model.favoritesOnly)
+        model.job = job; precondition(model.favorites == [items[0].id])
+        let real = folder.appendingPathComponent("real")
+        let dir = real.appendingPathComponent("recup_dir.1")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try Data([1, 2, 3]).write(to: dir.appendingPathComponent("sample.jpg"))
+        // On macOS the temp directory is opened under /var but the enumerator
+        // returns /private/var paths. Use a real indexed file to cover that case.
+        var diskJob = job; diskJob.id = UUID().uuidString; diskJob.jobPath = real.path
+        model.job = diskJob
+        let indexed = MediaIndex.read(diskJob.jobURL).items
+        precondition(indexed.count == 1)
+        model.toggleFavorite(indexed[0]); other.job = diskJob
+        precondition(other.favorites.contains(indexed[0].id), "A different spelling of the backing path must not lose stars")
+        print("PASS: automatic pagination boundaries, filtered photo/video navigation during live refresh, skip fragments, return to grid position, favorite persistence and cross-window changes")
+    }
     @MainActor static func main() async throws {
         let table = try JSONDecoder().decode(I18n.Table.self, from: Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1])))
-        let keys = ["start", "pause", "resume", "compare", "existing", "unmatched", "pending", "read_only", "scan", "files", "history", "scan_speed", "tip_scan_speed", "close", "preview_unavailable", "preview_excerpt", "preview_changed", "preview_needs_ffmpeg", "disk_access_help"]
+        let keys = ["start", "pause", "resume", "compare", "existing", "unmatched", "pending", "read_only", "scan", "files", "history", "scan_speed", "tip_scan_speed", "close", "preview_unavailable", "preview_excerpt", "preview_changed", "preview_needs_ffmpeg", "disk_access_help", "favorite_add", "favorite_remove", "favorites_only", "previous_media", "next_media", "file_info", "capture_date", "modified_date"]
         for language in InterfaceLanguage.allCases {
             for key in keys {
                 let value = I18n.text(key, language: language, table: table)
@@ -42,7 +113,7 @@ import Foundation
         model.index = MediaIndex(items: items, bytes: 5000)
         model.openMedia(items[0])
         precondition(model.previewItem?.id == items[0].id, "Photos must open inside the app")
-        model.previewItem = nil
+        model.closePreview()
         var records: [String: FileComparison] = [:]
         for (i, status) in ["existing", "unmatched", "error"].enumerated() { records[items[i].id] = FileComparison(size: 1000, modified: date.timeIntervalSince1970, status: status, original: "/tmp/DEMO/original.jpg", reason: "fixture") }
         records[items[4].id] = FileComparison(size: 1000, modified: date.timeIntervalSince1970, status: "existing", original: "", reason: "fixture")
@@ -118,6 +189,7 @@ import Foundation
         precondition(model.language == .cantoneseTraditional && model.martianMode)
         model.chooseLanguage(.japanese)
         precondition(model.language == .japanese && !model.martianMode)
+        try await checkBrowser(defaults)
         print("PASS: language packs; stale matches/dates; video year, unknown date and range preserve category; mixed-media years; retained errors/pending; latest search")
     }
 }

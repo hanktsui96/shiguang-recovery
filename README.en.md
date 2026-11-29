@@ -12,6 +12,10 @@ M2TS/MTS/TS playback first uses macOS. If video decoding or timeline progression
 
 Classification, date sorting and search run in the background. Search input is debounced; thumbnails use bounded concurrency and caching.
 
+The grid loads more near the bottom. Previous/next buttons or arrow keys browse the filtered order captured when a file is opened. Stars are stored locally per job and can filter the grid. The information panel separates embedded media dates from file modification time and shows dimensions and duration when readable.
+
+Open an existing job in a separate browser with `open -n "拾光恢復.app" --args --browse-results "/path/to/job"`. This window does not start scans or rebuild background indexes.
+
 Choose one or more sources, each with its own job and controls, and a destination on another physical drive. The source is opened read only. When needed, macOS authorizes the selected device’s read-only open right. The same connected disk can reuse access within one app session; ejecting, disconnecting or quitting releases it. The worker and PhotoRec normally run as the user. Ad-hoc updates may still require reconfiguring Full Disk Access. Pause and wait for the paused state before disconnecting it. Resume is explicit, never automatic. Denied or cancelled resume authorization preserves progress; the permission prompt can open system disk-access settings. PhotoRec carving can mix existing and deleted files and usually cannot restore original names or directories.
 
 After pausing, compare the source's current media inventory. **Hide existing** first checks complete-file SHA-256, then checks complete recovered content against a corresponding data range within an existing file. The latter applies to read-only, unencrypted APFS on a single physical store; physical overlap, size and samples only identify candidates and never confirm a match. Pending and unreadable items remain visible. “No match” is not proof of deletion. Filtering does not delete recovered output. Encrypted sources and APFS containers spanning physical drives are not supported.

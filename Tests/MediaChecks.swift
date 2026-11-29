@@ -139,6 +139,8 @@ import ImageIO
         precondition(thumbnail?.width == 120 && thumbnail?.height == 90)
         let after = try digest(photo.url)
         precondition(after == hash)
+        let photoInfo = await MediaDetails.read(photo, photo: nil, video: nil)
+        precondition(photoInfo.date == nil && photoInfo.pixels != nil, "Missing EXIF dates must stay unknown")
         var stale = photo; stale.size += 1
         precondition(PhotoDecoder.thumbnail(for: stale, maxPixelSize: 120) == nil)
         let temporary = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -150,6 +152,9 @@ import ImageIO
         precondition(PhotoDecoder.thumbnail(for: linked, maxPixelSize: 120) == nil)
         let video = try item(folder.appendingPathComponent("sample.mp4"), kind: .video)
         try await checkVideo(video)
+        let videoInfo = await MediaDetails.read(video, photo: nil, video: nil)
+        precondition(videoInfo.date == "2015-12-31" && videoInfo.pixels == "320 × 240" && videoInfo.duration != nil)
+        print("PASS: inspector reads the recovered media's pixels, original recording date and video duration")
         let broken = temporary.appendingPathComponent("fragment.mpg")
         try Data([0, 0, 1, 0xba, 0]).write(to: broken)
         let fragment = try item(broken, kind: .video)
