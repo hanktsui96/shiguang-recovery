@@ -279,9 +279,9 @@
     "en": "Download the local macOS recovery app."
   },
   "package_tip": {
-    "zh-Hant": "1.1.1 · Apple Silicon · macOS 14 或更新版本。使用臨時簽章，尚未經 Apple 公證。",
-    "yue-Hant": "1.1.1 · Apple Silicon · macOS 14 或更新版本。使用臨時簽章，尚未經 Apple 公證。",
-    "en": "Version 1.1.1 · Apple Silicon · macOS 14 or later. Ad-hoc signed; not notarized."
+    "zh-Hant": "1.1.2 · Apple Silicon · macOS 14 或更新版本。使用臨時簽章，尚未經 Apple 公證。",
+    "yue-Hant": "1.1.2 · Apple Silicon · macOS 14 或更新版本。使用臨時簽章，尚未經 Apple 公證。",
+    "en": "Version 1.1.2 · Apple Silicon · macOS 14 or later. Ad-hoc signed; not notarized."
   },
   "requirements_tip": {
     "zh-Hant": "macOS 14+、Apple Silicon。「現有檔案比對」需要 Apple 命令列工具中的 Python 3。掃描實體硬碟時，結果須存到另一顆實體磁碟。",
