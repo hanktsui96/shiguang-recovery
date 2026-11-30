@@ -5,11 +5,13 @@ import AppKit
 import UniformTypeIdentifiers
 
 enum AppSection: String, CaseIterable, Identifiable {
-    case scan = "搜尋與恢復", results = "找回的檔案", history = "掃描紀錄"
+    case current = "現有媒體", scan = "搜尋與恢復", candidates = "可恢復檔案", results = "找回的檔案", history = "掃描紀錄"
     var id: String { rawValue }
     var icon: String {
         switch self {
+        case .current: return "photo.stack"
         case .scan: return "externaldrive.fill"
+        case .candidates: return "arrow.down.to.line"
         case .results: return "photo.on.rectangle.angled"
         case .history: return "clock.arrow.circlepath"
         }
@@ -27,7 +29,6 @@ enum AppSection: String, CaseIterable, Identifiable {
 
 @MainActor
 final class AppModel: ObservableObject {
-    @Published private(set) var showingOpening: Bool
     weak var workspace: RecoveryWorkspace?
     private let preferences: UserDefaults
     private var galleryFeeds = Set<AnyCancellable>()
@@ -38,21 +39,32 @@ final class AppModel: ObservableObject {
     private var pendingPreviewPath: String?
     private var pendingGalleryReveal: String?
     private var browsedJobID: String?
-    private(set) var workspaceLoaded = false
-    @Published var section: AppSection = .scan
+    private(set) var canRestoreSelection = true
+    @Published private(set) var loadingHistory = false
+    func choseWork() { canRestoreSelection = false }
+    @Published var section: AppSection = .current
     @Published var disks: [RecoveryDisk] = []
     @Published var selectedDiskID: String?
     @Published var imageSource: RecoverySource?
     @Published var destination = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first ?? FileManager.default.homeDirectoryForCurrentUser
+    @Published private(set) var recordDestination: URL?
     @Published var photos = true
     @Published var videos = true
     @Published var keepBroken = false
     @Published var refreshing = false
+    @Published private(set) var sourceRefresh = 0
+    var sourceMediaSnapshot: (diskID: String, items: [RecoveredMedia])?
     @Published var preparing = false
     @Published var error: String?
+    @Published var candidateSelection = Set<String>()
+    @Published private(set) var candidatePreviewReady: String?
+    @Published private(set) var transferring = false
+    @Published private(set) var lastRestore: CatalogReceipt?
     @Published var job: RecoveryConfig? {
         didSet {
             if job?.id != oldValue?.id || job?.jobPath != oldValue?.jobPath {
+                candidateSelection = []
+                lastRestore = nil
                 closeAllPreviews(); galleryAnchor = nil; pendingGalleryReveal = nil
                 favoritesRoot = job.map { URL(fileURLWithPath: Self.indexedPath($0.jobURL), isDirectory: true) }
                 favorites = savedFavorites()
@@ -81,6 +93,7 @@ final class AppModel: ObservableObject {
     @Published var hideThumbnails = true { didSet { scheduleResults(resetPage: true) } }
     static let pageSize = 120
     @Published private(set) var limit = AppModel.pageSize
+    private var refreshAfterMove = false
     @Published var indexing = false
     @Published var language = InterfaceLanguage(rawValue: UserDefaults.standard.string(forKey: "interfaceLanguage") ?? "zh-Hant") ?? .traditional {
         didSet { UserDefaults.standard.set(language.rawValue, forKey: "interfaceLanguage") }
@@ -169,16 +182,20 @@ final class AppModel: ObservableObject {
         if let imageSource { return imageSource }
         return selectedDisk.map { RecoverySource(disk: $0) }
     }
-    var busy: Bool { preparing || authorizing || state?.phase.active == true }
+    var busy: Bool { preparing || authorizing || transferring || state?.phase.active == true }
     func t(_ key: String) -> String { I18n.text(key, language: language) }
     func decorative(_ key: String) -> String { martianMode ? MartianProfile.decorate(t(key)) : t(key) }
     func chooseLanguage(_ value: InterfaceLanguage) { language = value; martianMode = false }
     func chooseMartian(_ value: MartianProfile) { language = value.language; martianMode = true }
-    @discardableResult func openMedia(_ item: RecoveredMedia, bringForward: Bool = true, newWindow: Bool = false) -> MediaDocument? {
+    @discardableResult func openMedia(_ item: RecoveredMedia, from sequence: [RecoveredMedia]? = nil,
+                                     bringForward: Bool = true, newWindow: Bool = false) -> MediaDocument? {
         guard item.kind != .all else { return nil }
         pendingPreviewPath = nil; pendingGalleryReveal = nil; galleryAnchor = nil
         let cursor: MediaBrowserCursor
-        if let position = results.previewPositions[item.id] {
+        if let sequence, let position = sequence.firstIndex(where: { $0.id == item.id }) {
+            cursor = MediaBrowserCursor(items: sequence, offsets: Array(sequence.indices), position: position,
+                                        favoritesOnly: false, openedID: item.id)
+        } else if let position = results.previewPositions[item.id] {
             cursor = MediaBrowserCursor(items: results.items, offsets: results.previewOffsets, position: position,
                                         favoritesOnly: favoritesOnly, openedID: item.id)
         } else {
@@ -187,7 +204,7 @@ final class AppModel: ObservableObject {
         let document: MediaDocument
         if !newWindow, let existing = previewDocuments.last(where: { $0.cursor.current.id == item.id }) {
             document = existing
-            if !bringForward { existing.cursor = cursor }
+            if sequence != nil || !bringForward { existing.cursor = cursor }
         } else {
             document = MediaDocument(cursor)
             previewDocuments.append(document)
@@ -326,9 +343,8 @@ final class AppModel: ObservableObject {
         yearRangeEditor = false
     }
     func selectYear(_ value: Int?) { clearYearFilter(); selectedYear = value }
-    var canResume: Bool { job?.canResume == true && !busy && state?.phase != .completed }
+    var canResume: Bool { job?.isCatalog == true && job?.canResume == true && !busy && state?.phase != .completed }
     var canStart: Bool { !demoMode && job == nil && !busy && !comparisonRunning && source != nil && (photos || videos) }
-    var destinationLabel: String { destination.lastPathComponent }
 
     // Directory enumeration reports physical paths, including /private/var on macOS.
     private static func indexedPath(_ url: URL) -> String {
@@ -337,24 +353,23 @@ final class AppModel: ObservableObject {
         return String(cString: path)
     }
 
-    init(openingDefaults: UserDefaults = .standard, emptyWorkspace: Bool = false, initialResultsFolder: URL? = nil, initialMedia: URL? = nil) {
-        self.preferences = openingDefaults
+    init(preferences: UserDefaults = .standard, emptyWorkspace: Bool = false, initialResultsFolder: URL? = nil, initialMedia: URL? = nil) {
+        self.preferences = preferences
         self.initialResultsFolder = initialResultsFolder
+        recordDestination = preferences.string(forKey: "scanRecordDestination").map { URL(fileURLWithPath: $0, isDirectory: true) }
         if initialResultsFolder != nil { pendingPreviewPath = initialMedia.map(Self.indexedPath) }
-        showingOpening = !emptyWorkspace && !openingDefaults.bool(forKey: "didFinishSummerOpening")
         Self.libraryEdit.sink { [weak self] source in
             guard let self, self !== source, self.job?.id == source.job?.id else { return }
             self.refreshFavorites(); self.refreshVisionLabels()
         }.store(in: &galleryFeeds)
-        if emptyWorkspace { workspaceLoaded = true }
-        else if !showingOpening { loadWorkspace() }
+        if !emptyWorkspace { loadWorkspace() }
     }
 
     // Secondary galleries share the existing index and live scan updates. Each
     // has its own filters, scroll position and media windows.
     func makeGallery() -> AppModel? {
         guard let config = job else { return nil }
-        let gallery = AppModel(openingDefaults: preferences, emptyWorkspace: true)
+        let gallery = AppModel(preferences: preferences, emptyWorkspace: true)
         gallery.gallerySource = self
         gallery.browsedJobID = config.id
         gallery.job = config; gallery.section = .results
@@ -373,21 +388,7 @@ final class AppModel: ObservableObject {
         return gallery
     }
 
-    func replayOpening() {
-        closeAllPreviews()
-        preferences.removeObject(forKey: "didFinishSummerOpening")
-        showingOpening = true
-    }
-
-    func leaveOpening() {
-        preferences.set(true, forKey: "didFinishSummerOpening")
-        showingOpening = false
-        loadWorkspace()
-    }
-
     private func loadWorkspace() {
-        guard !workspaceLoaded else { return }
-        workspaceLoaded = true
         if demoMode {
             let demo = RecoveryDisk(device: "demo", mediaName: "DEMO", size: 2_000_000_000_000, blockSize: 512, partitionUUIDs: ["DEMO"], volumes: [DiskVolume(device: "demo", name: "家庭相簿 · DEMO", mountPoint: nil, encrypted: false, filesystem: "APFS")], spansMultipleDisks: false)
             disks = [demo]; selectedDiskID = demo.id
@@ -401,50 +402,71 @@ final class AppModel: ObservableObject {
         if let saved = UserDefaults.standard.string(forKey: "destination"), FileManager.default.fileExists(atPath: saved) {
             destination = URL(fileURLWithPath: saved, isDirectory: true)
         }
-        loadRecentJobs()
-        if let initialResultsFolder {
-            do {
-                let config = try validatedJob(at: initialResultsFolder)
-                // Another copy may be scanning here. Read its live state and
-                // build any missing preview metadata in memory.
-                browsedJobID = config.id
-                remember(config)
-                loadJob(config)
-                mediaFilter = .all
-                if let path = pendingPreviewPath, let root = favoritesRoot,
-                   path.hasPrefix(root.path + "/"), path.dropFirst(root.path.count + 1).split(separator: "/").first?.hasPrefix("recup_dir.") == true,
-                   let item = MediaIndex.recoveredFile(at: URL(fileURLWithPath: path)) {
-                    mediaFilter = item.kind
-                    openMedia(item)
-                    // Show the file immediately. Attach its neighbours when the album has finished indexing.
-                    pendingPreviewPath = item.id
-                    activeDocument?.revealOnClose = true
-                }
-            } catch {
-                self.error = error.localizedDescription
+        // Restoring an unplugged or permission-gated drive must not block the workspace at launch.
+        let paths = preferences.stringArray(forKey: "recentJobs") ?? []
+        let requested = initialResultsFolder
+        let recordFolder = recordDestination
+        loadingHistory = true
+        Task {
+            let (saved, preferred, explicit) = await Task.detached(priority: .userInitiated) {
+                var roots = recordFolder.map { [$0] } ?? []
+                if let support = try? JobFiles.supportURL(ownerUID: getuid()) { roots.append(support) }
+                let history = Self.savedJobs(paths: paths, roots: roots)
+                let preferred = requested == nil ? history.first(where: {
+                    (try? JobFiles.read(RecoveryState.self, from: $0.stateURL).phase.active) == true && JobFiles.isRunning($0.jobURL)
+                }) : nil
+                let chosen = requested.map { url in Result { try Self.validatedJob(at: url) } }
+                return (history, preferred, chosen)
+            }.value
+            if let workspace { workspace.restoreHistory(saved) } else { recentJobs = saved }
+            defer {
+                loadingHistory = false
+                workspace?.restoreRunning()
+                workspace?.adoptSavedCatalog()
             }
-        } else if let running = recentJobs.first(where: { JobFiles.isRunning($0.jobURL) }) ?? recentJobs.first {
-            loadJob(running)
+            guard canRestoreSelection, job == nil, !busy else { return }
+            if let explicit {
+                do { openInitialJob(try explicit.get()) }
+                catch { self.error = error.localizedDescription }
+            } else if let preferred { loadJob(preferred) }
         }
-        workspace?.restoreRunning()
-        refreshDisks()
     }
 
-    func refreshDisks() {
-        guard !demoMode, !refreshing else { return }
-        refreshing = true
-        Task {
-            do {
-                let found = try await Task.detached(priority: .userInitiated) { try DiskInventory.externalDisks() }.value
-                if let workspace { workspace.updateDisks(found) }
-                else { disks = found }
-            } catch { self.error = error.localizedDescription }
-            refreshing = false
+    private func openInitialJob(_ config: RecoveryConfig) {
+        // Another copy may be scanning here. Read its live state and
+        // build any missing preview metadata in memory.
+        browsedJobID = config.id
+        remember(config)
+        loadJob(config)
+        mediaFilter = .all
+        if let path = pendingPreviewPath, let root = favoritesRoot,
+           path.hasPrefix(root.path + "/"), path.dropFirst(root.path.count + 1).split(separator: "/").first?.hasPrefix("recup_dir.") == true,
+           let item = MediaIndex.recoveredFile(at: URL(fileURLWithPath: path)) {
+            mediaFilter = item.kind
+            openMedia(item)
+            // Show the file immediately. Attach its neighbours when the album has finished indexing.
+            pendingPreviewPath = item.id
+            activeDocument?.revealOnClose = true
+        }
+    }
+
+    func refreshDisks() { sourceRefresh &+= 1; workspace?.refreshDisks() }
+
+    func applyDiskInventory(_ updated: [RecoveryDisk]) {
+        if updated != disks { disks = updated }
+        if job == nil, !busy, selectedDiskID != nil, selectedDisk == nil {
+            selectedDiskID = nil
+        }
+        if job == nil && imageSource == nil && selectedDiskID == nil && !busy && section == .current {
+            let mounted = updated.filter { $0.volumes.contains { $0.mountPoint != nil } }
+            let preferred = preferences.string(forKey: "preferredSourceID")
+            selectedDiskID = (mounted.first { $0.id == preferred } ?? mounted.first)?.id
         }
     }
 
     func chooseDisk(_ disk: RecoveryDisk) {
-        let choice = RecoverySource(disk: disk)
+        guard let attached = disks.first(where: { $0.device == disk.device && $0.id == disk.id }) else { return }
+        let choice = RecoverySource(disk: attached)
         if let workspace { workspace.choose(choice) }
         else { setDraftSource(choice) }
     }
@@ -463,26 +485,41 @@ final class AppModel: ObservableObject {
         else { setDraftSource(image) }
     }
 
-    func chooseDestination(at url: URL) {
-        guard !busy else { return }
-        destination = url.resolvingSymlinksInPath()
-        UserDefaults.standard.set(destination.path, forKey: "destination")
+    func chooseRecordDestination(_ folder: URL?) throws {
+        guard job == nil, !busy else { throw RecoveryError(t("tip_pause")) }
+        let resolved = folder?.resolvingSymlinksInPath().standardizedFileURL
+        if let resolved, let disk = selectedDisk { try DiskInventory.ensureDifferentDisk(source: disk, destination: resolved) }
+        if let resolved, !FileManager.default.isWritableFile(atPath: resolved.path) { throw CocoaError(.fileWriteNoPermission) }
+        if let workspace { workspace.setRecordDestination(resolved) }
+        else { applyRecordDestination(resolved) }
+    }
+
+    func applyRecordDestination(_ folder: URL?) {
+        recordDestination = folder
+        preferences.set(folder?.path, forKey: "scanRecordDestination")
     }
 
     func start() {
         guard canStart, let source else { return }
         preparing = true
-        let dest = destination
-        let p = photos, v = videos, b = keepBroken
+        let p = photos, v = videos, b = keepBroken, recordFolder = recordDestination
         Task {
             do {
                 let config = try await Task.detached(priority: .userInitiated) {
-                    try JobFiles.prepare(source: source, destination: dest, photos: p, videos: v, keepBroken: b)
+                    let destination: URL
+                    if let recordFolder { destination = recordFolder }
+                    else {
+                        destination = try JobFiles.supportURL(ownerUID: getuid())
+                        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true,
+                                                                attributes: [.posixPermissions: 0o700])
+                    }
+                    return try JobFiles.prepare(source: source, destination: destination, photos: p, videos: v, keepBroken: b, catalog: true)
                 }.value
                 job = config
                 state = try JobFiles.read(RecoveryState.self, from: config.stateURL)
                 index = MediaIndex(items: [], bytes: 0)
                 remember(config)
+                if section == .scan || section == .current { section = .candidates }
                 preparing = false
                 launch(config, resume: false)
             } catch {
@@ -512,6 +549,7 @@ final class AppModel: ObservableObject {
 
     private func launch(_ config: RecoveryConfig, resume: Bool) {
         preparing = true
+        if config.isCatalog, section == .scan { section = .candidates }
         Task {
             do {
                 let (outputLease, attachment) = try await Task.detached(priority: .userInitiated) {
@@ -608,7 +646,10 @@ final class AppModel: ObservableObject {
     }
 
     func retry() {
-        guard !busy, let job, !job.canResume, !JobFiles.isRunning(job.jobURL) else { return }
+        guard !busy, let job, job.isCatalog, !job.canResume, !JobFiles.isRunning(job.jobURL) else { return }
+        let flag = job.jobURL.appendingPathComponent("暫停請求")
+        do { if FileManager.default.fileExists(atPath: flag.path) { try FileManager.default.removeItem(at: flag) } }
+        catch { self.error = error.localizedDescription; return }
         launch(job, resume: false)
     }
 
@@ -644,13 +685,21 @@ final class AppModel: ObservableObject {
             let wasActive = state?.phase.active ?? false
             if state != fresh { state = fresh }
             if background { return }
+            if job.isCatalog, wasActive, section == .scan,
+               fresh.phase == .completed || (fresh.phase == .paused && fresh.found > 0) { section = .candidates }
             if wasActive && !fresh.phase.active { refreshIndex(force: true) }
             let interval: Double = lastIndexedFound != fresh.found ? 6 : 30
             if forceIndex || (busy && Date().timeIntervalSince(lastIndexed) > interval) { refreshIndex(force: forceIndex) }
         }
     }
 
+    func recoveredFilesDidMove() {
+        if let source = gallerySource, source.job?.id == job?.id { source.recoveredFilesDidMove(); return }
+        if indexing { refreshAfterMove = true } else { refreshIndex(force: true) }
+    }
+
     func refreshIndex(force: Bool = false) {
+        guard job?.isCatalog != true else { return }
         guard !indexing, let job else { return }
         indexing = true
         lastIndexed = Date()
@@ -668,6 +717,7 @@ final class AppModel: ObservableObject {
                 refreshVideoCatalog()
             }
             indexing = false
+            if refreshAfterMove { refreshAfterMove = false; refreshIndex(force: true) }
         }
     }
 
@@ -683,8 +733,9 @@ final class AppModel: ObservableObject {
         imageSource = config.source.disk == nil ? config.source : nil
         photos = config.photos; videos = config.videos; keepBroken = config.keepBroken
         selectedDiskID = config.source.disk?.id
-        destination = config.jobURL.deletingLastPathComponent().deletingLastPathComponent()
-        section = RawDiskAccessDenied.matches(state?.message ?? "") ? .scan : .results
+        if !config.isCatalog { destination = config.jobURL.deletingLastPathComponent().deletingLastPathComponent() }
+        let needsScan = RawDiskAccessDenied.matches(state?.message ?? "") || (!config.isCatalog && state?.phase.active == true)
+        section = needsScan ? .scan : (config.isCatalog ? .candidates : .results)
         index = MediaIndex(items: [], bytes: 0)
         launchingSince = nil
         comparison = nil
@@ -699,6 +750,7 @@ final class AppModel: ObservableObject {
 
     func activateJob() {
         guard !demoMode, let config = job else { return }
+        if config.isCatalog { poll(); return }
         if savedCatalogJob != config.id {
             savedCatalogJob = config.id
             loadingSavedCatalogs = true
@@ -734,14 +786,31 @@ final class AppModel: ObservableObject {
         section = .scan
     }
 
-    private func validatedJob(at folder: URL) throws -> RecoveryConfig {
+    nonisolated private static func validatedJob(at folder: URL) throws -> RecoveryConfig {
         let config = try JobFiles.read(RecoveryConfig.self, from: folder.appendingPathComponent("工作設定.json"))
         guard config.jobURL.standardizedFileURL == folder.standardizedFileURL else { throw RecoveryError("工作資料夾已搬移。繼續掃描需要原來的路徑；已有檔案可直接在 Finder 開啟。") }
         guard config.ownerUID == getuid() else { throw RecoveryError("這個工作由其他使用者建立。") }
         return config
     }
+
+    nonisolated static func savedJobs(paths: [String], roots: [URL]) -> [RecoveryConfig] {
+        var indicated = Set(paths.map { URL(fileURLWithPath: $0).deletingLastPathComponent().standardizedFileURL })
+        let fm = FileManager.default
+        let support = try? JobFiles.supportURL(ownerUID: getuid())
+        for root in Set(roots.map { $0.resolvingSymlinksInPath().standardizedFileURL }) {
+            let names = root.path == support?.path ? [JobFiles.scanRecordsFolder, "Catalogs"] : [JobFiles.scanRecordsFolder]
+            for name in names {
+                let parent = root.appendingPathComponent(name, isDirectory: true)
+                let folders = (try? fm.contentsOfDirectory(at: parent, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])) ?? []
+                for folder in folders where (try? folder.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+                    indicated.insert(folder.standardizedFileURL)
+                }
+            }
+        }
+        return indicated.compactMap { try? validatedJob(at: $0) }.sorted { $0.createdAt > $1.createdAt }
+    }
     func openExistingJob(at folder: URL) throws {
-        let config = try validatedJob(at: folder)
+        let config = try Self.validatedJob(at: folder)
         remember(config)
         selectJob(config)
     }
@@ -773,10 +842,101 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func openFolder() { if let job { NSWorkspace.shared.open(job.jobURL) } }
+    var resultFolder: URL? { job?.isCatalog == true ? lastRestore?.destination : job?.jobURL }
+    func openFolder() { if let resultFolder { NSWorkspace.shared.open(resultFolder) } }
+
+    func restoreCandidates(_ selection: Set<String>, from jobID: String, to folder: URL) throws {
+        guard let job, job.id == jobID, job.isCatalog, !busy, !selection.isEmpty else {
+            throw RecoveryError(t("select_candidates"))
+        }
+        transferring = true
+        Task {
+            defer { transferring = false; refreshDisks() }
+            do {
+                let (report, _) = try await Self.transfer(CatalogTransfer(destination: folder, candidates: selection), job: job)
+                if !report.recovered.isEmpty {
+                    candidateSelection.subtract(report.recovered)
+                    lastRestore = report
+                    if let destination = report.destination {
+                        self.destination = destination
+                        preferences.set(destination.path, forKey: "destination")
+                    }
+                }
+                if let message = report.error { error = message }
+                if let remount = report.remount { state?.remountMessage = remount }
+            } catch { self.error = error.localizedDescription }
+        }
+    }
+
+    var candidateDisk: RecoveryDisk? {
+        guard let source = job?.source, source.isDevice else { return nil }
+        return disks.first { source.matches(RecoverySource(disk: $0)) }
+    }
+
+    var canPreviewCandidates: Bool {
+        guard let job, job.isCatalog, !transferring, !preparing,
+              job.source.disk == nil || candidateDisk != nil else { return false }
+        switch state?.phase {
+        case .authorizing, .preparing, .pausing: return false
+        default: return true
+        }
+    }
+
+    func readCandidate(_ item: RecoveryCandidate, in jobID: String) async throws -> CandidateContent {
+        guard let job, job.id == jobID, canPreviewCandidates else { throw RecoveryError(t("preview_unavailable")) }
+        let disk = candidateDisk
+        let preview = try await CandidatePreviewAccess.shared.preview(item, config: job, disk: disk)
+        try Task.checkCancellation()
+        if candidatePreviewReady != jobID { candidatePreviewReady = jobID }
+        return preview
+    }
+
+    private nonisolated static func transfer(_ request: CatalogTransfer, job: RecoveryConfig) async throws -> (CatalogReceipt, Data) {
+        try await Task.detached(priority: .userInitiated) {
+            let identifier = UUID()
+            let requestURL = RecoveryCatalog.requestURL(identifier, in: job)
+            let receiptURL = RecoveryCatalog.receiptURL(identifier, in: job)
+            try JobFiles.write(request, to: requestURL)
+            defer {
+                try? FileManager.default.removeItem(at: requestURL)
+                try? FileManager.default.removeItem(at: receiptURL)
+            }
+            let fallback = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent().appendingPathComponent("RecoveryWorker")
+            let process = Process(), stdout = Pipe(), stderr = Pipe()
+            process.executableURL = Bundle.main.url(forAuxiliaryExecutable: "RecoveryWorker") ?? fallback
+            var arguments = ["--config", job.configURL.path, "--transfer", identifier.uuidString]
+            let attachment = try job.source.disk.map { try DiskAttachment(DiskInventory.resolve($0)) }
+            let channel = try attachment.map { _ in try DiskAccessChannel() }
+            if let attachment { arguments += ["--disk-attachment", String(attachment.registryID)] }
+            process.arguments = arguments
+            process.standardInput = channel?.child ?? FileHandle.nullDevice
+            process.standardOutput = stdout
+            process.standardError = stderr
+            do { try process.run() }
+            catch {
+                try? channel?.child.close()
+                try? channel?.parent.close()
+                throw error
+            }
+            try? channel?.child.close()
+            let authorization: Task<String?, Never>? = attachment.flatMap { disk in channel.map { socket in
+                Task.detached(priority: .userInitiated) { DiskAccessSessions.shared.serve(socket.parent, attachment: disk) }
+            } }
+            let diagnostic: Task<Data, Never> = Task.detached { stderr.fileHandleForReading.readDataToEndOfFile() }
+            let data = stdout.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            let accessError = await authorization?.value
+            let output = String(decoding: await diagnostic.value, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard var report = try? JobFiles.read(CatalogReceipt.self, from: receiptURL) else {
+                throw RecoveryError(accessError ?? output.nilIfEmpty ?? "未能開啟選取的候選檔案。")
+            }
+            if let accessError, report.error != nil { report.error = accessError }
+            return (report, data)
+        }.value
+    }
 
     func pollComparison() {
-        guard let job, !comparisonReading, Date().timeIntervalSince(lastComparisonRead) >= 3 else { return }
+        guard let job, !job.isCatalog, !comparisonReading, Date().timeIntervalSince(lastComparisonRead) >= 3 else { return }
         comparisonReading = true
         lastComparisonRead = Date()
         let id = job.id
@@ -798,6 +958,7 @@ final class AppModel: ObservableObject {
     }
 
     func startComparison() {
+        guard job?.isCatalog != true else { return }
         guard !busy, let job, job.source.isDevice else { return }
         if ComparisonFiles.running(job.jobURL) { lastComparisonRead = .distantPast; pollComparison(); return }
         guard let script = Bundle.main.url(forResource: "compare_embedded", withExtension: "py") else { error = "compare_embedded.py"; return }
@@ -883,12 +1044,13 @@ final class AppModel: ObservableObject {
         if let workspace { workspace.remember(config); return }
         recentJobs.removeAll { $0.id == config.id }
         recentJobs.insert(config, at: 0)
-        recentJobs = Array(recentJobs.prefix(40))
-        UserDefaults.standard.set(recentJobs.map { $0.configURL.path }, forKey: "recentJobs")
+        Self.saveJobPaths(recentJobs, to: preferences)
     }
 
-    private func loadRecentJobs() {
-        let paths = UserDefaults.standard.stringArray(forKey: "recentJobs") ?? []
-        recentJobs = paths.compactMap { try? JobFiles.read(RecoveryConfig.self, from: URL(fileURLWithPath: $0)) }.filter { $0.ownerUID == getuid() }
+    static func saveJobPaths(_ jobs: [RecoveryConfig], to defaults: UserDefaults = .standard) {
+        let paths = jobs.map { $0.configURL.path }
+        let known = Set(paths)
+        defaults.set(paths + (defaults.stringArray(forKey: "recentJobs") ?? []).filter { !known.contains($0) }, forKey: "recentJobs")
     }
+
 }

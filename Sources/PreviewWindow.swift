@@ -6,6 +6,7 @@ import Combine
 enum PreviewWindowSize: String, CaseIterable {
     case standard, large, maximized
     static let preferenceKey = "previewWindowSize"
+    static var preferred: Self { UserDefaults.standard.string(forKey: preferenceKey).flatMap(Self.init(rawValue:)) ?? .large }
     var label: String { self == .maximized ? "maximize" : "window_size_" + rawValue }
     func initial(in screen: NSRect) -> NSSize {
         let base = MediaPreviewWindow.initial
@@ -15,7 +16,7 @@ enum PreviewWindowSize: String, CaseIterable {
     }
 }
 
-final class MediaPreviewWindow: NSWindow {
+final class MediaPreviewWindow: XPNavigableWindow {
     static let minimum = NSSize(width: 310, height: 215)
     static let initial = NSSize(width: 860, height: 620)
     private var normalFrame: NSRect?
@@ -175,10 +176,14 @@ final class MediaPreviewWindow: NSWindow {
             self.gallery = gallery; self.model = next; document = doc
             let item = doc.cursor.current
             let screen = (gallery.screen ?? NSScreen.main)?.visibleFrame ?? gallery.frame
-            let preference = PreviewWindowSize(rawValue: UserDefaults.standard.string(forKey: PreviewWindowSize.preferenceKey) ?? "") ?? .large
+            let preference = PreviewWindowSize.preferred
             let size = preference.initial(in: screen)
             let window = MediaPreviewWindow(contentRect: NSRect(origin: .zero, size: size),
                 styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+            window.navigate = { [weak next, weak doc] step in
+                guard let doc else { return }
+                next?.movePreview(by: step, in: doc)
+            }
             window.isReleasedWhenClosed = false
             window.isRestorable = false
             window.tabbingMode = .disallowed

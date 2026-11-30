@@ -81,7 +81,7 @@ enum DiskInventory {
         try Commands.plist(["info", "-plist", deviceOrMount])
     }
 
-    static func externalDisks() throws -> [RecoveryDisk] {
+    static func externalDisks(details: (String, [String: Any]) throws -> [String: Any] = { device, _ in try info(device) }) throws -> [RecoveryDisk] {
         let list = try Commands.plist(["list", "-plist", "external", "physical"])
         // Fail closed: APFS topology is needed to identify sibling volumes safely.
         let apfs = try Commands.plist(["apfs", "list", "-plist"])
@@ -90,7 +90,7 @@ enum DiskInventory {
         var disks: [RecoveryDisk] = []
         for entry in entries {
             guard let device = entry["DeviceIdentifier"] as? String else { continue }
-            let diskInfo = try info(device)
+            let diskInfo = try details(device, entry)
             guard diskInfo["Internal"] as? Bool == false,
                   diskInfo["WholeDisk"] as? Bool == true,
                   diskInfo["VirtualOrPhysical"] as? String == "Physical"
@@ -104,7 +104,7 @@ enum DiskInventory {
                       partition["Content"] as? String != "EFI"
                 else { continue }
                 if partition["Content"] as? String != "Apple_APFS" {
-                    let pi = try info(pd)
+                    let pi = try details(pd, partition)
                     volumes.append(volume(pi, fallbackDevice: pd))
                 }
             }
@@ -115,7 +115,7 @@ enum DiskInventory {
                 if stores.count != 1 { spans = true }
                 for v in container["Volumes"] as? [[String: Any]] ?? [] {
                     guard let vd = v["DeviceIdentifier"] as? String else { continue }
-                    let vi = try info(vd)
+                    let vi = try details(vd, v)
                     volumes.append(volume(vi, fallbackDevice: vd))
                 }
             }
@@ -211,7 +211,8 @@ enum DiskInventory {
         return bytes.int64Value
     }
 
-    static func validateDestination(_ destination: URL, source: RecoverySource) throws {
+    static func validateDestination(_ destination: URL, source: RecoverySource,
+                                    requiredBytes: Int64 = 1_073_741_824, largestFileBytes: Int64? = nil) throws {
         let fm = FileManager.default
         var directory: ObjCBool = false
         guard fm.fileExists(atPath: destination.path, isDirectory: &directory), directory.boolValue else {
@@ -222,8 +223,12 @@ enum DiskInventory {
         let root = try volumeRoot(for: destination)
         let vi = try info(root.path)
         let fs = (vi["FilesystemType"] as? String ?? "").lowercased()
-        guard fs != "msdos" else { throw RecoveryError("FAT32 無法儲存超過 4GB 的影片。請選擇 APFS、HFS+ 或 exFAT 磁碟。") }
-        guard try availableBytes(at: destination) >= 1_073_741_824 else { throw RecoveryError("儲存位置剩餘空間不足 1GB，請選擇空間更多的磁碟。") }
+        guard fs != "msdos" || (largestFileBytes.map { $0 <= Int64(UInt32.max) } ?? false) else {
+            throw RecoveryError("FAT32 無法儲存超過 4GB 的影片。請選擇 APFS、HFS+ 或 exFAT 磁碟。")
+        }
+        guard try availableBytes(at: destination) >= requiredBytes else {
+            throw RecoveryError("儲存位置空間不足，需要至少 \(formattedBytes(requiredBytes))。")
+        }
     }
 }
 
@@ -284,7 +289,9 @@ struct RecoveryConfig: Codable {
     var photos: Bool
     var videos: Bool
     var keepBroken: Bool
+    var catalogOnly: Bool? = nil
 
+    var isCatalog: Bool { catalogOnly == true }
     var jobURL: URL { URL(fileURLWithPath: jobPath, isDirectory: true) }
     var configURL: URL { jobURL.appendingPathComponent("工作設定.json") }
     var stateURL: URL { jobURL.appendingPathComponent("掃描狀態.json") }
@@ -437,6 +444,7 @@ struct ScanSpeedMeter {
 }
 
 enum JobFiles {
+    static let scanRecordsFolder = "拾光掃描紀錄"
     static func supportURL(ownerUID: UInt32) throws -> URL {
         guard let account = getpwuid(uid_t(ownerUID)) else { throw RecoveryError("找不到使用者帳戶。") }
         return URL(fileURLWithPath: String(cString: account.pointee.pw_dir), isDirectory: true)
@@ -553,7 +561,8 @@ enum JobFiles {
             return state
         } ?? nil
     }
-    static func prepare(source: RecoverySource, destination: URL, photos: Bool, videos: Bool, keepBroken: Bool) throws -> RecoveryConfig {
+    static func prepare(source: RecoverySource, destination: URL, photos: Bool, videos: Bool, keepBroken: Bool,
+                        catalog: Bool = false) throws -> RecoveryConfig {
         guard photos || videos else { throw RecoveryError("請至少選擇相片或影片。") }
         var checked = source
         if let disk = source.disk { checked.disk = try DiskInventory.resolve(disk) }
@@ -569,13 +578,14 @@ enum JobFiles {
         formatter.timeZone = TimeZone(identifier: "Asia/Shanghai")
         formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
         let id = UUID().uuidString
-        let parent = real.appendingPathComponent("拾光恢復結果", isDirectory: true)
+        let parent = real.appendingPathComponent(catalog ? scanRecordsFolder : "拾光恢復結果", isDirectory: true)
         if FileManager.default.fileExists(atPath: parent.path) {
             guard parent.resolvingSymlinksInPath().standardizedFileURL.path == parent.standardizedFileURL.path else { throw RecoveryError("結果資料夾是符號連結，請選擇其他儲存位置。") }
         }
         let job = parent.appendingPathComponent("\(formatter.string(from: Date()))_\(id.prefix(6))", isDirectory: true)
         try FileManager.default.createDirectory(at: job, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        let config = RecoveryConfig(id: id, createdAt: Date(), ownerUID: getuid(), source: checked, jobPath: job.path, photos: photos, videos: videos, keepBroken: keepBroken)
+        let config = RecoveryConfig(id: id, createdAt: Date(), ownerUID: getuid(), source: checked, jobPath: job.path,
+                                    photos: photos, videos: videos, keepBroken: keepBroken, catalogOnly: catalog ? true : nil)
         try write(config, to: config.configURL)
         try prepareLock(config)
         try write(RecoveryState(phase: .preparing, message: "準備掃描；來源只會以唯讀方式開啟。", total: checked.size), to: config.stateURL)
@@ -602,8 +612,8 @@ enum JobFiles {
     }
 }
 
-enum MediaKind: String, CaseIterable { case all = "全部", photo = "相片", video = "影片", fragment = "片段" }
-struct RecoveredMedia: Identifiable, Hashable {
+enum MediaKind: String, CaseIterable, Codable { case all = "全部", photo = "相片", video = "影片", fragment = "片段" }
+struct RecoveredMedia: Identifiable, Hashable, Codable {
     var url: URL
     var size: Int64
     var modified: Date
@@ -658,6 +668,28 @@ struct MediaIndex: Equatable {
         guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, Darwin.read(fd, &header, 24) == 24 else { return false }
         return (header[0..<4].elementsEqual("RIFF".utf8) && header[8..<12].elementsEqual("CDXA".utf8)) ||
             (header[0..<4].elementsEqual([0,0,1,0xba]) && (header[4] >> 4 == 2 || header[4] >> 6 == 1))
+    }
+
+    // .ts is also used for TypeScript and translation catalogues. Require
+    // consecutive MPEG transport packet headers when browsing a live volume.
+    static func isTransportStream(_ url: URL) -> Bool {
+        let fd = open(url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        let capacity = 1224
+        var bytes = [UInt8](repeating: 0, count: capacity), info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return false }
+        let count = Darwin.read(fd, &bytes, capacity)
+        for packetSize in [188, 192, 204] where count > 3 * packetSize + 3 {
+            let starts = min(packetSize, count - 3 * packetSize - 3)
+            if (0..<starts).contains(where: { start in
+                (0..<4).allSatisfy { packet in
+                    let index = start + packet * packetSize
+                    return bytes[index] == 0x47 && bytes[index + 3] & 0x30 != 0
+                }
+            }) { return true }
+        }
+        return false
     }
 
     private static let mediaKeys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey]

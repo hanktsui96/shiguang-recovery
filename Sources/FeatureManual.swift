@@ -3,7 +3,7 @@ import AppKit
 import SwiftUI
 
 private enum ManualTopic: String, CaseIterable, Identifiable {
-    case scan, comparison, dates, browser, playback, windows, vision, opening
+    case scan, comparison, dates, browser, duplicates, playback, windows, vision
     var id: Self { self }
 
     var heading: String {
@@ -14,8 +14,8 @@ private enum ManualTopic: String, CaseIterable, Identifiable {
         case .browser: return "files"
         case .playback: return "video"
         case .windows: return "preview_window_size"
+        case .duplicates: return "dupe_title"
         case .vision: return "local_vision"
-        case .opening: return "summer_album"
         }
     }
     var icon: String {
@@ -26,20 +26,20 @@ private enum ManualTopic: String, CaseIterable, Identifiable {
         case .browser: return "photo.on.rectangle"
         case .playback: return "film"
         case .windows: return "macwindow.on.rectangle"
+        case .duplicates: return "square.on.square"
         case .vision: return "tag"
-        case .opening: return "house"
         }
     }
     var path: [String] {
         switch self {
-        case .scan: return ["scan", "source", "destination", "start"]
+        case .scan: return ["current_media", "scan", "recoverable_media", "recover_to"]
         case .comparison: return ["tools_menu", "compare"]
         case .dates: return ["files", "year_range"]
         case .browser: return ["files"]
         case .playback: return ["settings", "autoplay_on_open"]
         case .windows: return ["settings", "preview_window_size"]
+        case .duplicates: return ["files", "dupe_title", "dupe_scan"]
         case .vision: return ["local_vision", "analyze_media"]
-        case .opening: return ["help_menu", "summer_replay"]
         }
     }
     var shortcuts: [(keys: String, action: String)] {

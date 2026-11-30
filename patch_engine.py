@@ -110,4 +110,79 @@ replace("phmain.c", "  /*@ assert valid_ph_param(&params); */\n#if defined(ENABL
   }
   /*@ assert valid_ph_param(&params); */
 #if defined(ENABLE_DFXML)''')
+# Keep the normal carver and its format checks. In catalogue mode the checks
+# read from the carver's source runs through a seekable, read-only stream.
+catalog = Path(__file__).resolve().parent / "Scripts/photorec_catalog.inc"
+(root / catalog.name).write_bytes(catalog.read_bytes())
+replace("photorec.c", '#include "dfxml.h"\n', '#include "dfxml.h"\n#include "photorec_catalog.inc"\n')
+replace("photorec.h", "#define PH_INVALID_OFFSET", '''int sg_catalog_enabled(void);
+int sg_catalog_start(void);
+FILE *sg_catalog_open(disk_t *disk, const file_recovery_t *file);
+void sg_catalog_record(const file_recovery_t *file, disk_t *disk);
+void sg_catalog_finish(void);
+
+#define PH_INVALID_OFFSET''')
+replace("photorec_check_header.h", '''    file_recovery->handle=fopen_with_retry(file_recovery->filename,"w+b");
+#else
+    file_recovery->handle=fopen(file_recovery->filename,"w+b");''', '''    file_recovery->handle=sg_catalog_enabled() ? sg_catalog_open(params->disk, file_recovery) : fopen_with_retry(file_recovery->filename,"w+b");
+#else
+    file_recovery->handle=sg_catalog_enabled() ? sg_catalog_open(params->disk, file_recovery) : fopen(file_recovery->filename,"w+b");''')
+replace("psearchn.c", "if(fwrite(buffer,blocksize,1,file_recovery.handle)<1)",
+        "if(!sg_catalog_enabled() && fwrite(buffer,blocksize,1,file_recovery.handle)<1)")
+replace("phbf.c", 'if(!(file_recovery.handle=fopen(file_recovery.filename,"w+b")))',
+        'if(!(file_recovery.handle=sg_catalog_enabled() ? sg_catalog_open(params->disk, &file_recovery) : fopen(file_recovery.filename,"w+b")))')
+replace("phbf.c", "if(fwrite(buffer,blocksize,1,file_recovery.handle)<1)",
+        "if(!sg_catalog_enabled() && fwrite(buffer,blocksize,1,file_recovery.handle)<1)")
+path = root / "phbf.c"
+before = "if(fwrite(block_buffer, blocksize, 1, file_recovery->handle)<1)"
+after = "if(!sg_catalog_enabled() && fwrite(block_buffer, blocksize, 1, file_recovery->handle)<1)"
+contents = path.read_text()
+if after not in contents:
+    if contents.count(before) != 3:
+        raise SystemExit("Patch context mismatch: phbf.c writes")
+    path.write_text(contents.replace(before, after))
+replace("phbf.c", "\tunlink(file_recovery.filename);", "\tif(!sg_catalog_enabled()) unlink(file_recovery.filename);")
+
+replace("photorec.c", "      file_recovery->file_check(file_recovery);", '''      if(sg_catalog_enabled()) my_fseek(file_recovery->handle, 0, SEEK_END);
+      file_recovery->file_check(file_recovery);''')
+replace("photorec.c", "    unlink(file_recovery->filename);\n    return;", "    if(!sg_catalog_enabled()) unlink(file_recovery->filename);\n    return;")
+replace("photorec.c", "#if defined(HAVE_FTRUNCATE)\n  fflush(file_recovery->handle);", '''  if(sg_catalog_enabled())
+  {
+    fclose(file_recovery->handle);
+    file_recovery->handle=NULL;
+  }
+  else
+  {
+#if defined(HAVE_FTRUNCATE)
+  fflush(file_recovery->handle);''')
+replace("photorec.c", "  if((++params->file_nbr)%MAX_FILES_PER_DIR==0)", '''  }
+  if((++params->file_nbr)%MAX_FILES_PER_DIR==0 && !sg_catalog_enabled())''')
+replace("photorec.c", "      unlink(file_recovery->filename);\n    }", "      if(!sg_catalog_enabled()) unlink(file_recovery->filename);\n    }")
+replace("photorec.c", "    unlink(file_recovery->filename);\n  }\n  file_block_truncate_zero", "    if(!sg_catalog_enabled()) unlink(file_recovery->filename);\n  }\n  file_block_truncate_zero")
+path = root / "photorec.c"
+before = "  file_block_log(file_recovery, params->disk->sector_size);\n#ifdef ENABLE_DFXML"
+after = "  file_block_log(file_recovery, params->disk->sector_size);\n  if(sg_catalog_enabled()) sg_catalog_record(file_recovery, params->disk);\n#ifdef ENABLE_DFXML"
+contents = path.read_text()
+if after not in contents:
+    if contents.count(before) != 2:
+        raise SystemExit("Patch context mismatch: photorec.c catalogue rows")
+    path.write_text(contents.replace(before, after))
+
+replace("phrecn.c", "  /* make the first recup_dir */\n  params->dir_num=photorec_mkdir(params->recup_dir, params->dir_num);", '''  if(sg_catalog_enabled())
+  {
+    if(!sg_catalog_start())
+    {
+      fprintf(stderr, "Cannot open recovery candidate catalogue: %s\\n", strerror(errno));
+      return 1;
+    }
+  }
+  else params->dir_num=photorec_mkdir(params->recup_dir, params->dir_num);''')
+replace("phrecn.c", "  xml_open(params->recup_dir, params->dir_num);\n  xml_setup(params->disk, params->partition);",
+        "  if(!sg_catalog_enabled()) { xml_open(params->recup_dir, params->dir_num); xml_setup(params->disk, params->partition); }")
+replace("phrecn.c", "\tind_stop=fat_unformat(params, options, list_search_space);",
+        "\tind_stop=sg_catalog_enabled() ? PSTATUS_EACCES : fat_unformat(params, options, list_search_space);")
+replace("phrecn.c", "  free_header_check();\n#ifdef ENABLE_DFXML\n  xml_shutdown();",
+        "  free_header_check();\n  if(sg_catalog_enabled()) sg_catalog_finish();\n#ifdef ENABLE_DFXML\n  xml_shutdown();")
+replace("file_jpg.c", "  jpg_save_thumbnail(file_recovery, (const char *)buffer, nbytes, thumb_offset, thumb_size);",
+        "  if(getenv(\"SHIGUANG_CATALOG\")==NULL) jpg_save_thumbnail(file_recovery, (const char *)buffer, nbytes, thumb_offset, thumb_size);")
 print("PhotoRec integration patches applied.")

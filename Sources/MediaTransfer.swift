@@ -51,6 +51,7 @@ struct MediaFileHandle: NSViewRepresentable {
     var highlightsFocus = false
     var previewShortcut = false
     var onClick: (() -> Void)?
+    var onPan: ((CGSize) -> Void)?
 
     func makeNSView(context: Context) -> MediaDragView {
         let view = MediaDragView()
@@ -64,6 +65,7 @@ struct MediaFileHandle: NSViewRepresentable {
         view.highlightsFocus = highlightsFocus
         view.previewShortcut = previewShortcut
         view.onClick = onClick
+        view.onPan = onPan
     }
 }
 
@@ -72,7 +74,9 @@ final class MediaDragView: NSView, NSDraggingSource {
     var highlightsFocus = false
     var previewShortcut = false
     var onClick: (() -> Void)?
+    var onPan: ((CGSize) -> Void)?
     private var mouseDownPoint: NSPoint?
+    private var panPoint: NSPoint?
 
     override var acceptsFirstResponder: Bool { true }
     override var mouseDownCanMoveWindow: Bool { false }
@@ -110,18 +114,30 @@ final class MediaDragView: NSView, NSDraggingSource {
     }
 
     override func mouseDown(with event: NSEvent) {
-        mouseDownPoint = event.locationInWindow
+        if onPan != nil && !event.modifierFlags.contains(.option) { panPoint = event.locationInWindow }
+        else { mouseDownPoint = event.locationInWindow }
         window?.makeFirstResponder(self)
     }
 
     override func mouseUp(with event: NSEvent) {
         let wasClick = mouseDownPoint != nil && bounds.contains(convert(event.locationInWindow, from: nil))
         mouseDownPoint = nil
+        panPoint = nil
         if wasClick { onClick?() }
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        if let onPan { onPan(CGSize(width: event.scrollingDeltaX, height: event.scrollingDeltaY)) }
+        else { super.scrollWheel(with: event) }
     }
 
     override func mouseDragged(with event: NSEvent) {
         let point = event.locationInWindow
+        if let previous = panPoint {
+            panPoint = point
+            onPan?(CGSize(width: point.x - previous.x, height: previous.y - point.y))
+            return
+        }
         guard let start = mouseDownPoint, hypot(point.x - start.x, point.y - start.y) >= 4 else { return }
         mouseDownPoint = nil
         guard let item = file(), let payload = MediaTransfer.pasteboardItem(for: item, includeImage: false) else {

@@ -25,7 +25,7 @@ import Darwin
         guard result.status == 0 else { throw RecoveryError(result.text) }
     }
 
-    static func carve(_ source: FileHandle, engine: URL, into output: URL, expected: Data) throws {
+    static func carve(_ source: FileHandle, engine: URL, into output: URL, existing: Set<Data>, expected: Data) throws {
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
         let child = Process()
         child.executableURL = engine
@@ -36,19 +36,48 @@ import Darwin
         try child.run(); child.waitUntilExit()
         guard child.terminationStatus == 0 else { throw RecoveryError("Actual engine failed to scan virtual disk") }
         let photos = MediaIndex.read(output).items
-        precondition(photos.contains { (try? Data(contentsOf: $0.url)) == expected })
+        let recovered = try photos.filter { $0.kind == .photo && !$0.isThumbnail && !$0.isBroken }.map { try Data(contentsOf: $0.url) }
+        precondition(existing.isSubset(of: Set(recovered)))
+        precondition(recovered.filter { !existing.contains($0) } == [expected], "Recover the exact deleted JPEG alongside the two live files")
     }
 
     static func main() async throws {
+        if CommandLine.arguments.dropFirst().first == "--release-stdin" {
+            try DiskAccessChannel.releaseStandardInput()
+            var byte: UInt8 = 0
+            guard Darwin.read(STDIN_FILENO, &byte, 1) == 0 else { throw RecoveryError("Detached stdin must be open at EOF") }
+            return
+        }
+        // The worker inherits a real socket at fd 0. Verify that releasing it
+        // yields EOF locally and closes the original channel to the parent.
+        let channel = try DiskAccessChannel()
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL
+        process.arguments = ["--release-stdin"]
+        process.standardInput = channel.child
+        try process.run()
+        try channel.child.close()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0, try channel.parent.read(upToCount: 1)?.isEmpty != false else {
+            throw RecoveryError("Failed to release the worker's authorization channel")
+        }
+        print("PASS: inherited authorization socket replaced with open, EOF-only stdin")
+
         let fm = FileManager.default
         let tmp = fm.temporaryDirectory.appendingPathComponent("Shiguang session " + UUID().uuidString, isDirectory: true)
         try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: tmp) }
         let resources = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
-        let expected = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[2]))
+        let assets = URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true)
+        let expected = try Data(contentsOf: assets.appendingPathComponent("height.jpg"))
+        let existing = try Set(["soda.jpg", "lane.jpg"].map { try Data(contentsOf: assets.appendingPathComponent($0)) })
         let image = tmp.appendingPathComponent("test.img")
-        try fm.copyItem(at: resources.appendingPathComponent("Opening/summer.img"), to: image)
+        try fm.copyItem(at: URL(fileURLWithPath: CommandLine.arguments[3]), to: image)
         let before = try Data(contentsOf: image)
+        let root = 19 * 512
+        precondition(before.count == 1_474_560 && before[root + 64] == 0xe5)
+        precondition(String(decoding: before[(root + 32)..<(root + 43)], as: UTF8.self) == "IMG_0016JPG")
+        precondition(String(decoding: before[(root + 96)..<(root + 107)], as: UTF8.self) == "IMG_0018JPG")
         let disk = try attach(image)
         var connected = true
         defer { if connected { DiskAccessSessions.shared.release(device: disk.device); try? detach(disk) } }
@@ -98,7 +127,7 @@ import Darwin
             precondition(served == nil && readerCreations.value == 1 && sessions.contains(disk))
             guard let handle else { throw RecoveryError("Missing read-only descriptor") }
             try disk.check(handle)
-            try carve(handle, engine: engine, into: tmp.appendingPathComponent("Run \(run)"), expected: expected)
+            try carve(handle, engine: engine, into: tmp.appendingPathComponent("Run \(run)"), existing: existing, expected: expected)
             try handle.close()
         }
         let wrong = try FileHandle(forUpdating: image)

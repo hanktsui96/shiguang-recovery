@@ -2,7 +2,7 @@
 
 Original pixel CRT, floppy and folder icons, optional static CRT texture, and a quick viewer with zoom and fit-to-window.
 
-Open the searchable offline feature manual from the XP or macOS Help menu; it covers 30 interface languages. Large previews initially use about 90% of available screen width and height and can be resized.
+Open the searchable offline feature manual from the XP or macOS Help menu; it covers 30 interface languages; translations have not all been manually reviewed. Large previews initially use about 90% of available screen width and height and can be resized.
 
 [繁體中文](README.md) · [Downloads](https://github.com/hanktsui96/shiguang-recovery/releases)
 
@@ -24,19 +24,18 @@ The grid loads more near the bottom. Previous/next buttons or arrow keys browse 
 
 Drag a Files thumbnail, preview photo or preview title filename to Finder or an input that accepts attachments. Click a grid filename or open a preview, press ⌘C, then ⌘V at the destination; the preview toolbar also has a copy button. Transfers use the recovered original, and dragging allows copying only. The destination must support file or image paste.
 
-Opening a recovery job uses the Windows XP-style main window, retaining the top menus, toolbar and Scan / Files / History sidebar. Open a photo or video from Files to browse, star it or view information. The Guangzhou home opening remains on first launch.
+Opening a recovery job uses the Windows XP-style main window, retaining the top menus, toolbar and Scan / Files / History sidebar. Open a photo or video from Files to browse, star it or view information.
 
 Use `open -n "拾光恢復.app" --args --browse-results "/path/to/job"` to open an existing job without automatically starting or resuming a scan. Missing date metadata is read into memory without rewriting the job’s date indexes through this entry point.
 
-Choose one or more sources, each with its own job and controls, and a destination on another physical drive. The source is opened read only. When needed, macOS authorizes the selected device’s read-only open right. The same connected disk can reuse access within one app session; ejecting, disconnecting or quitting releases it. The worker and PhotoRec normally run as the user. Ad-hoc updates may still require reconfiguring Full Disk Access. Pause and wait for the paused state before disconnecting it. Resume is explicit, never automatic. Denied or cancelled resume authorization preserves progress; the permission prompt can open system disk-access settings. PhotoRec carving can mix existing and deleted files and usually cannot restore original names or directories.
+Choose a mounted source under Existing Media, then scan read-only to build a candidate index. Browse candidate photos and videos in grid or list view; when scanning is paused or complete, select items and restore them to a folder on another physical drive. Only selected files are written. Pause and wait for confirmation before disconnecting; resume is explicit. Supported read-only mounts can remain mounted during scans; other sources may be unmounted and remounted read-only. Candidate status does not prove deletion or intact recovery.
 
-After pausing, compare the source's current media inventory. **Hide existing** first checks complete-file SHA-256, then checks complete recovered content against a corresponding data range within an existing file. The latter applies to read-only, unencrypted APFS on a single physical store; physical overlap, size and samples only identify candidates and never confirm a match. Pending and unreadable items remain visible. “No match” is not proof of deletion. Filtering does not delete recovered output. Encrypted sources and APFS containers spanning physical drives are not supported.
+The Files view can browse exported media and older jobs. Duplicate review groups exact and similar items for user review, with a reversible holding area. Optional local Ollama chat can help search media; users supply the service and model.
+For older recovery jobs, after pausing, compare the source's current media inventory. **Hide existing** first checks complete-file SHA-256, then checks complete recovered content against a corresponding data range within an existing file. The latter applies to read-only, unencrypted APFS on a single physical store; physical overlap, size and samples only identify candidates and never confirm a match. Pending and unreadable items remain visible. “No match” is not proof of deletion. Filtering does not delete recovered output. Encrypted sources and APFS containers spanning physical drives are not supported.
 
 Year filters preserve the selected photo/video category. Dates come from embedded media metadata; years prefer valid embedded date strings before UTC normalization. They are not deletion dates; device clocks may be wrong. Missing or invalid dates stay unknown and remain visible by default.
 
 30 language choices and optional Mars display styles. Some help text falls back to English.
-
-The playable opening visits an ordinary Guangzhou home in 2002. It uses a bundled floppy image and PhotoRec to recover a tutorial photo; the people, photos and scenes are fictional artwork. Sources can scan, pause and resume independently. Concurrent scanning and independent pause were verified with two test images; physical devices were checked only for interface switching.
 
 <details><summary><strong>Verify it yourself</strong></summary>
 

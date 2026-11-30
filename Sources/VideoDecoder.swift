@@ -6,6 +6,7 @@ import ImageIO
 struct PreparedVideo {
     let asset: AVURLAsset
     let proxy: TransportPreview?
+    let initialTime: CMTime?
 }
 
 enum VideoDecoder {
@@ -34,7 +35,7 @@ enum VideoDecoder {
         }
     }
 
-    private static func frame(of asset: AVURLAsset, maxPixelSize: Int) async throws -> CGImage {
+    static func frame(of asset: AVURLAsset, maxPixelSize: Int) async throws -> CGImage {
         let generator = AVAssetImageGenerator(asset: asset)
         let size = max(1, min(4096, maxPixelSize))
         generator.maximumSize = CGSize(width: size, height: size)
@@ -95,8 +96,9 @@ enum VideoDecoder {
 
     static func prepare(for item: RecoveredMedia, compatibilityOnly: Bool = false) async throws -> PreparedVideo {
         guard item.isCurrentFile else { throw VideoPreviewError.changed }
-        if !compatibilityOnly, let (asset, _) = try? await checkedNative(item, pixelSize: 16, checkTimeline: true) {
-            return PreparedVideo(asset: asset, proxy: nil)
+        let windowsMedia = MediaIndex.videoDemuxers[item.url.pathExtension.lowercased()] == "asf"
+        if !compatibilityOnly, !windowsMedia, let (asset, _) = try? await checkedNative(item, pixelSize: 16, checkTimeline: true) {
+            return PreparedVideo(asset: asset, proxy: nil, initialTime: nil)
         }
         try Task.checkCancellation()
         var copy: TransportPreview?
@@ -107,10 +109,80 @@ enum VideoDecoder {
         }
         let proxy: TransportPreview
         if let copy { proxy = copy }
-        else { proxy = try await TransportPreview.render(item, as: .clip) }
+        else { proxy = try await TransportPreview.render(item, as: .clip(start: 0)) }
         let asset = try await nativeAsset(at: proxy.url)
-        _ = try await frame(of: asset, maxPixelSize: 16)
-        return PreparedVideo(asset: asset, proxy: proxy)
+        let first = try await frame(of: asset, maxPixelSize: windowsMedia ? 128 : 16)
+        guard windowsMedia, !hasVisibleDetail(first) else {
+            return PreparedVideo(asset: asset, proxy: proxy, initialTime: nil)
+        }
+        if let start = try await visibleStart(in: asset) {
+            return PreparedVideo(asset: asset, proxy: proxy, initialTime: start)
+        }
+        if proxy.isExcerpt,
+           let later = try? await TransportPreview.render(item, as: .clip(start: TransportPreview.clipSeconds)),
+           let laterAsset = try? await nativeAsset(at: later.url) {
+            let first = try? await frame(of: laterAsset, maxPixelSize: 128)
+            let start = first.map(hasVisibleDetail) == true ? CMTime.zero : try await visibleStart(in: laterAsset)
+            if let start { return PreparedVideo(asset: laterAsset, proxy: later, initialTime: start) }
+        }
+        // Intentional dark footage remains playable even without a brighter sample.
+        try Task.checkCancellation()
+        return PreparedVideo(asset: asset, proxy: proxy, initialTime: nil)
+    }
+
+    private static func hasVisibleDetail(_ image: CGImage) -> Bool {
+        let width = 40, height = 24
+        var luma = [UInt8](repeating: 0, count: width * height)
+        let rendered = luma.withUnsafeMutableBytes { buffer -> Bool in
+            guard let raster = CGContext(data: buffer.baseAddress, width: width, height: height, bitsPerComponent: 8,
+                                         bytesPerRow: width, space: CGColorSpaceCreateDeviceGray(),
+                                         bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return false }
+            raster.interpolationQuality = .low
+            raster.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        guard rendered else { return false }
+        var bright = 0, total = 0
+        for value in luma {
+            if value > 34 { bright += 1 }
+            total += Int(value)
+        }
+        return bright >= luma.count / 20 && total >= 8 * luma.count
+    }
+
+    private static func visibleStart(in asset: AVURLAsset) async throws -> CMTime? {
+        guard let duration = try? await asset.load(.duration).seconds, duration.isFinite, duration > 0.4 else { return nil }
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.maximumSize = CGSize(width: 128, height: 128)
+        generator.appliesPreferredTrackTransform = true
+        generator.requestedTimeToleranceBefore = .zero
+        generator.requestedTimeToleranceAfter = CMTime(value: 100, timescale: 600)
+        return try await withTaskCancellationHandler {
+            func visibleFrame(at second: Double) async -> CMTime? {
+                let requested = CMTime(seconds: second, preferredTimescale: 600)
+                guard let frame = try? await generator.image(at: requested),
+                      frame.actualTime.isNumeric, hasVisibleDetail(frame.image) else { return nil }
+                return frame.actualTime
+            }
+            let lastSample = min(40, duration - 0.2)
+            let times = [0.5, 1, 2, 4, 7, 10, 13, 16, 19, 23, 28, 34].filter { $0 < lastSample } + [lastSample]
+            var lastDark = 0.0
+            for second in times {
+                try Task.checkCancellation()
+                if var visible = await visibleFrame(at: second) {
+                    for _ in 0..<4 where visible.seconds - lastDark > 0.18 {
+                        try Task.checkCancellation()
+                        let middle = (lastDark + visible.seconds) / 2
+                        if let frame = await visibleFrame(at: middle) { visible = frame }
+                        else { lastDark = middle }
+                    }
+                    return visible
+                }
+                lastDark = second
+            }
+            try Task.checkCancellation()
+            return nil
+        } onCancel: { generator.cancelAllCGImageGeneration() }
     }
 
     static func thumbnail(for item: RecoveredMedia, maxPixelSize: Int) async -> CGImage? {

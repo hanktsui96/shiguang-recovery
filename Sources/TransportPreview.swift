@@ -9,7 +9,8 @@ enum VideoPreviewError: Error {
 /// A private playback copy or thumbnail. The player owns its lifetime.
 final class TransportPreview {
     enum Output {
-        case movie, clip
+        case movie
+        case clip(start: Int)
         case thumbnail(Int)
     }
 
@@ -23,14 +24,15 @@ final class TransportPreview {
     }
 
     let url: URL
-    let isExcerpt: Bool
+    let excerptStart: Int?
+    var isExcerpt: Bool { excerptStart != nil }
     private let folder: URL
     private init(output: Output) throws {
         let filename: String
         switch output {
-        case .movie: isExcerpt = false; filename = "preview.mp4"
-        case .clip: isExcerpt = true; filename = "preview.mp4"
-        case .thumbnail: isExcerpt = false; filename = "frame.jpg"
+        case .movie: excerptStart = nil; filename = "preview.mp4"
+        case .clip(let start): excerptStart = start; filename = "preview.mp4"
+        case .thumbnail: excerptStart = nil; filename = "frame.jpg"
         }
         folder = FileManager.default.temporaryDirectory.appendingPathComponent("shiguang-preview-" + UUID().uuidString, isDirectory: true)
         url = folder.appendingPathComponent(filename)
@@ -113,11 +115,14 @@ final class TransportPreview {
             video = true
             let caps: [String]
             let outputLimit: Int
-            if case .movie = output {
+            if case .clip(let start) = output {
+                // Output-side seek works even when the private copy contains only the ASF prefix.
+                caps = (start > 0 ? ["-ss", String(start)] : []) + ["-t", String(clipSeconds)]
+                inputLimit = start > 0 ? 48 * 1024 * 1024 : 32 * 1024 * 1024
+                outputLimit = 12 * 1024 * 1024; deadline = .seconds(30)
+            } else {
                 guard item.size <= fullInputLimit else { throw VideoPreviewError.unreadable }
                 caps = []; inputLimit = fullInputLimit; outputLimit = fullOutputLimit; deadline = .seconds(30)
-            } else {
-                caps = ["-t", String(clipSeconds)]; inputLimit = 32 * 1024 * 1024; outputLimit = 12 * 1024 * 1024; deadline = .seconds(30)
             }
             options = caps + ["-vf", "scale=w='min(960,iw)':h='min(540,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2",
                        "-fps_mode", "vfr", "-c:v", "libx264", "-threads", "2", "-preset", "veryfast", "-crf", "22",

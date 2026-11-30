@@ -35,6 +35,15 @@ def check(folder, checker):
     encode('archive-mpeg4.mkv', ['-c:v', 'mpeg4', '-bf', '1', '-c:a', 'libmp3lame'], seconds=26)
     encode('archive-h264.mkv', ['-c:v', 'libx264', '-c:a', 'aac'])
     encode('windows-media.wmv', ['-c:v', 'wmv2', '-c:a', 'wmav2'])
+    encode('windows-black-lead.wmv', ['-vf', "drawbox=color=black:t=fill:enable='lt(t,4)'",
+                                      '-c:v', 'wmv2', '-c:a', 'wmav2'], seconds=11)
+    samples[-1]['firstVisible'] = 4
+    late = encode('windows-late-scene.asf', ['-vf', "drawbox=color=black:t=fill:enable='lt(t,24)'",
+                                            '-c:v', 'wmv2', '-c:a', 'wmav2'], seconds=42)
+    with late.open('r+b') as stream:
+        # Shape a large input without spending disk space or read time filling its tail.
+        stream.truncate(129 * 1024 * 1024)
+    samples[-1].update(firstVisible=24, excerptAt=20)
     encode('quicktime.mov', ['-c:v', 'cinepak', '-c:a', 'pcm_s16be'], rate=5)
     encode('miniDV.dv', ['-pix_fmt', 'yuv420p', '-c:v', 'dvvideo', '-f', 'dv'], size='720x576', rate=25, audio=False)
     encode('realvideo.rm', ['-c:v', 'rv20', '-c:a', 'ac3', '-ar', '44100', '-f', 'rm'])

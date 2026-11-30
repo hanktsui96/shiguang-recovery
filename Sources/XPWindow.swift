@@ -27,6 +27,20 @@ let xpTitleGradient = LinearGradient(stops: [
     weak var window: NSWindow?
 }
 
+class XPNavigableWindow: NSWindow {
+    var navigate: ((Int) -> Void)?
+
+    override func sendEvent(_ event: NSEvent) {
+        let modifiers = event.modifierFlags.intersection([.command, .option, .shift, .control])
+        if event.type == .keyDown, modifiers.isEmpty, !(firstResponder is NSTextView), let navigate,
+           let key = event.charactersIgnoringModifiers?.unicodeScalars.first?.value {
+            if key == UInt32(NSLeftArrowFunctionKey) { navigate(-1); return }
+            if key == UInt32(NSRightArrowFunctionKey) { navigate(1); return }
+        }
+        super.sendEvent(event)
+    }
+}
+
 struct XPWindowAnchor: NSViewRepresentable {
     let reference: XPWindowReference
     final class Anchor: NSView {
@@ -128,14 +142,15 @@ extension View {
 @MainActor final class XPUtilityWindow: NSObject, NSWindowDelegate {
     private static var controllers: [String: XPUtilityWindow] = [:]
     private let id: String
-    private let window: NSWindow
+    private let window: XPNavigableWindow
     private let host: NSHostingView<AnyView>
     private weak var model: AppModel?
     private var closeAction: (() -> Void)?
 
     @discardableResult
     static func open<Content: View>(_ id: String, model: AppModel, titleKey: String, icon: String, size: NSSize,
-                                    minimum: NSSize, onClose: (() -> Void)? = nil, @ViewBuilder content: () -> Content) -> NSWindow {
+                                    minimum: NSSize, navigate: ((Int) -> Void)? = nil, onClose: (() -> Void)? = nil,
+                                    @ViewBuilder content: () -> Content) -> NSWindow {
         let panel: XPUtilityWindow
         if let existing = controllers[id] { panel = existing }
         else {
@@ -147,19 +162,27 @@ extension View {
             panel.host.rootView = AnyView(XPUtilityContent(model: model, titleKey: titleKey, icon: icon, content: content()))
         }
         panel.closeAction = onClose
+        panel.window.navigate = navigate
         panel.window.title = model.t(titleKey)
         if panel.window.isMiniaturized { panel.window.deminiaturize(nil) }
         panel.window.makeKeyAndOrderFront(nil)
         return panel.window
     }
     static func close(_ id: String) { controllers[id]?.window.close() }
+    @discardableResult
+    static func raise(_ id: String) -> Bool {
+        guard let window = controllers[id]?.window else { return false }
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        window.makeKeyAndOrderFront(nil)
+        return true
+    }
     private init(id: String, size: NSSize, minimum: NSSize) {
         self.id = id
         let screen = NSApp.keyWindow?.screen ?? NSScreen.main
         let area = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1024, height: 768)
         let width = min(size.width, area.width), height = min(size.height, area.height)
         let rect = NSRect(x: area.midX - width / 2, y: area.midY - height / 2, width: width, height: height)
-        window = NSWindow(contentRect: NSRect(origin: .zero, size: rect.size),
+        window = XPNavigableWindow(contentRect: NSRect(origin: .zero, size: rect.size),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                           backing: .buffered, defer: false)
         host = NSHostingView(rootView: AnyView(EmptyView()))
@@ -202,13 +225,77 @@ struct XPCheckStyle: ToggleStyle {
     }
 }
 
+struct XPMenuOption {
+    let name: String
+    var icon: String? = nil
+    var checked = false
+    var enabled = true
+    var separatorBefore = false
+    let action: () -> Void
+}
+
+@MainActor private final class XPMenuLocation: ObservableObject {
+    weak var view: NSView?
+
+    func show(_ options: [XPMenuOption], above: Bool) {
+        guard let view, view.window != nil else { return }
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        for option in options {
+            if option.separatorBefore { menu.addItem(.separator()) }
+            let command = XPMenuCommand(option.action)
+            let item = NSMenuItem(title: option.name, action: #selector(XPMenuCommand.choose(_:)), keyEquivalent: "")
+            item.representedObject = command
+            item.target = command
+            item.state = option.checked ? .on : .off
+            item.isEnabled = option.enabled
+            if let icon = option.icon { item.image = NSImage(systemSymbolName: icon, accessibilityDescription: nil) }
+            menu.addItem(item)
+        }
+        let point = NSPoint(x: view.bounds.minX, y: above ? view.bounds.maxY + menu.size.height : view.bounds.minY)
+        menu.popUp(positioning: nil, at: point, in: view)
+    }
+}
+
+@MainActor private final class XPMenuCommand: NSObject {
+    let action: () -> Void
+    init(_ action: @escaping () -> Void) { self.action = action }
+    @objc func choose(_ sender: NSMenuItem) { DispatchQueue.main.async(execute: action) }
+}
+
+private struct XPMenuAnchor: NSViewRepresentable {
+    let location: XPMenuLocation
+    final class Anchor: NSView {
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+    func makeNSView(context: Context) -> Anchor { Anchor() }
+    func updateNSView(_ view: Anchor, context: Context) { location.view = view }
+}
+
+struct XPActionMenu<Face: View>: View {
+    let title: String
+    var above = false
+    @ViewBuilder var face: () -> Face
+    let options: () -> [XPMenuOption]
+    @StateObject private var location = XPMenuLocation()
+
+    var body: some View {
+        Button {
+            let items = options()
+            DispatchQueue.main.async { location.show(items, above: above) }
+        } label: { face().contentShape(Rectangle()) }
+            .buttonStyle(.plain).accessibilityLabel(title)
+            .background(XPMenuAnchor(location: location))
+    }
+}
+
 struct XPChoice<Value: Hashable>: View {
     let label: String
     @Binding var selection: Value
     let choices: [Value]
     let title: (Value) -> String
     var body: some View {
-        ClassicMenu(title: label) {
+        XPActionMenu(title: label) {
             HStack(spacing: 8) {
                 Text(title(selection)).lineLimit(1)
                 Spacer(minLength: 2)
@@ -216,12 +303,8 @@ struct XPChoice<Value: Hashable>: View {
                     .frame(width: 20, height: 20).background(LinearGradient(colors: [.white, xpBlue.opacity(0.18)], startPoint: .top, endPoint: .bottom))
                     .overlay(Rectangle().strokeBorder(xpBlue.opacity(0.45)))
             }.padding(.leading, 7).padding(2).background(.white).overlay(Rectangle().strokeBorder(Color.gray))
-        } items: {
-            ForEach(choices, id: \.self) { option in
-                Button { selection = option } label: {
-                    if option == selection { Label(title(option), systemImage: "checkmark") } else { Text(title(option)) }
-                }
-            }
+        } options: {
+            choices.map { option in XPMenuOption(name: title(option), checked: option == selection) { selection = option } }
         }.accessibilityValue(title(selection))
     }
 }

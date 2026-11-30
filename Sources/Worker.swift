@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import ImageIO
 
 // The worker runs as the job owner. Physical sources arrive as a validated
 // read-only descriptor from the GUI over an inherited anonymous socket.
@@ -58,8 +59,7 @@ final class RecoveryWorker {
         }
     }
 
-    func run() throws -> Never {
-        try dropPrivileges()
+    private func resolveSource() throws -> RecoverySource {
         if let expected = config.source.disk {
             let live = try DiskInventory.resolve(expected)
             guard let id = attachmentID, try DiskAttachment(live).registryID == id else {
@@ -71,30 +71,47 @@ final class RecoveryWorker {
         } else {
             _ = try config.source.checkedImageURL()
         }
-        let checkedSource = sourceDisk.map { RecoverySource(disk: $0) } ?? config.source
-        try DiskInventory.validateDestination(config.jobURL, source: checkedSource)
+        return sourceDisk.map { RecoverySource(disk: $0) } ?? config.source
+    }
+
+    private func acquireJobLock() throws {
         let lockURL = try JobFiles.lockURL(config)
         lockFD = open(lockURL.path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard lockFD >= 0, flock(lockFD, LOCK_EX | LOCK_NB) == 0 else { throw RecoveryError("這個恢復工作已在執行，不能重複啟動。") }
         hasLock = true
-        let storage = try ScanStorage.plan(source: checkedSource, destination: config.jobURL)
-        if sourceDisk != nil, try DiskInventory.mountedPhysicalDevices(containing: config.jobURL) != storage.output {
-            throw RecoveryError("儲存磁碟的身分已改變，請重新選擇。")
-        }
-        try ScanStorage.prepare(storage, owner: config.ownerUID)
-        storageLease = try ScanStorage(storage, owner: config.ownerUID)
+    }
+
+    private func openSource(allowMounted: Bool = false, keepMountedFiles: Bool = false) throws {
         if let live = sourceDisk {
             let attachment = try DiskAttachment(live)
             guard attachment.registryID == attachmentID else { throw RecoveryError(DiskAttachment.changed) }
+            if keepMountedFiles {
+                let before = try DiskInventory.resolve(live)
+                guard try DiskAttachment(before) == attachment else { throw RecoveryError(DiskAttachment.changed) }
+                if !onlyReadOnlyMounts(before) {
+                    mountedVolumes = before.volumes.filter { $0.mountPoint != nil }
+                    try unmount(live, attachment: attachment)
+                    remountReadOnly()
+                }
+            }
             var handle = try DiskAccessChannel.request(on: STDIN_FILENO)
             // A system prompt can remain open while the user disconnects a disk.
             let beforeUnmount = try DiskInventory.resolve(live)
             guard try DiskAttachment(beforeUnmount) == attachment else { throw RecoveryError(DiskAttachment.changed) }
             try attachment.check(handle)
-            mountedVolumes = beforeUnmount.volumes.filter { $0.mountPoint != nil }
-            let unmount = try Commands.run("/usr/sbin/diskutil", ["unmountDisk", "/dev/\(live.device)"])
-            guard unmount.status == 0 else {
-                throw RecoveryError("無法卸載來源硬碟。請關閉正在使用這顆硬碟的視窗後再試。\n\(unmount.text.prefix(250))")
+            if allowMounted, onlyReadOnlyMounts(beforeUnmount), let handle {
+                mountedVolumes.removeAll { saved in
+                    beforeUnmount.volumes.contains { $0.device == saved.device && $0.mountPoint != nil }
+                }
+                sourceHandle = handle
+                try DiskAccessChannel.releaseStandardInput()
+                return
+            }
+            let stillMounted = beforeUnmount.volumes.filter { $0.mountPoint != nil }
+            let savedDevices = Set(mountedVolumes.map(\.device))
+            mountedVolumes += stillMounted.filter { !savedDevices.contains($0.device) }
+            if !stillMounted.isEmpty {
+                try unmount(live, attachment: attachment)
             }
             try attachment.check()
             let unmounted = try DiskInventory.resolve(live)
@@ -110,15 +127,64 @@ final class RecoveryWorker {
             guard let handle else { throw RecoveryError("硬碟正在使用中，請稍後再試。") }
             try attachment.check(handle)
             sourceHandle = handle
-            // Do not leave fd 0 vacant before launching the engine.
-            let empty = FileHandle.nullDevice
-            guard dup2(empty.fileDescriptor, STDIN_FILENO) >= 0 else { throw POSIXError(.EBADF) }
+            try DiskAccessChannel.releaseStandardInput()
         } else {
             let sourcePath = try config.source.checkedImageURL().path
             let fd = open(sourcePath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
             guard fd >= 0 else { throw RecoveryError("無法以唯讀方式開啟來源：\(String(cString: strerror(errno)))") }
             sourceHandle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         }
+    }
+
+    private func onlyReadOnlyMounts(_ disk: RecoveryDisk) -> Bool {
+        disk.volumes.allSatisfy { volume in
+            guard let path = volume.mountPoint else { return true }
+            var filesystem = statfs()
+            guard statfs(path, &filesystem) == 0, filesystem.f_flags & UInt32(MNT_RDONLY) != 0 else { return false }
+            let mount = withUnsafeBytes(of: filesystem.f_mntonname) { String(cString: $0.bindMemory(to: CChar.self).baseAddress!) }
+            let device = withUnsafeBytes(of: filesystem.f_mntfromname) { String(cString: $0.bindMemory(to: CChar.self).baseAddress!) }
+            return mount == path && device == "/dev/" + volume.device
+        }
+    }
+
+    private func unmount(_ disk: RecoveryDisk, attachment: DiskAttachment) throws {
+        try attachment.check()
+        let result = try Commands.run("/usr/sbin/diskutil", ["unmountDisk", "/dev/\(disk.device)"])
+        guard result.status == 0 else {
+            throw RecoveryError("無法卸載來源硬碟。請關閉正在使用這顆硬碟的視窗後再試。\n\(result.text.prefix(250))")
+        }
+    }
+
+    private var pauseRequested: Bool {
+        FileManager.default.fileExists(atPath: config.jobURL.appendingPathComponent("暫停請求").path)
+    }
+
+    func run() throws -> Never {
+        try dropPrivileges()
+        let checkedSource = try resolveSource()
+        try DiskInventory.validateDestination(config.jobURL, source: checkedSource)
+        try acquireJobLock()
+        let storage = try ScanStorage.plan(source: checkedSource, destination: config.jobURL)
+        if sourceDisk != nil, try DiskInventory.mountedPhysicalDevices(containing: config.jobURL) != storage.output {
+            throw RecoveryError("儲存磁碟的身分已改變，請重新選擇。")
+        }
+        try ScanStorage.prepare(storage, owner: config.ownerUID)
+        storageLease = try ScanStorage(storage, owner: config.ownerUID)
+        if config.isCatalog {
+            if !resume { saveState() }
+            do {
+                try RecoveryCatalog.prepareScan(config, live: sourceDisk, resume: resume) { pauseRequested }
+                if pauseRequested { throw CancellationError() }
+            }
+            catch is CancellationError {
+                if resume, let prior = try? JobFiles.scanState(config) { state = prior }
+                state.phase = resume && config.canResume ? .paused : .interrupted
+                state.message = state.phase == .paused ? "進度已儲存。可查看已找到的候選檔案。" : "掃描已停止。"
+                saveState()
+                exit(0)
+            }
+        }
+        try openSource(allowMounted: config.isCatalog, keepMountedFiles: config.isCatalog)
         try JobFiles.validateForWorker(config, configURL: config.configURL)
         guard try DiskInventory.physicalDevices(for: config.jobURL) == storage.output else {
             throw RecoveryError("儲存磁碟的身分已改變，請重新選擇。")
@@ -144,6 +210,7 @@ final class RecoveryWorker {
         var environment = ProcessInfo.processInfo.environment
         environment["SHIGUANG_UID"] = String(config.ownerUID)
         environment["SHIGUANG_GID"] = String(ownerGID)
+        environment["SHIGUANG_CATALOG"] = config.isCatalog ? "1" : nil
         environment["LC_ALL"] = "C"
         environment["HOME"] = String(cString: getpwuid(uid_t(config.ownerUID))!.pointee.pw_dir)
         engine.environment = environment
@@ -163,7 +230,11 @@ final class RecoveryWorker {
         try logHandle?.seekToEnd()
         state.phase = .scanning
         state.enginePID = engine.processIdentifier
-        state.message = resume ? "已從上次進度繼續搜尋。找回的檔案會直接存到結果資料夾。" : "正以唯讀方式搜尋來源；找回的檔案會直接存到結果資料夾。"
+        if config.isCatalog {
+            state.message = "唯讀搜尋中。掃描只建立候選索引。"
+        } else {
+            state.message = resume ? "已從上次進度繼續搜尋。找回的檔案會直接存到結果資料夾。" : "正以唯讀方式搜尋來源；找回的檔案會直接存到結果資料夾。"
+        }
         speedMeter.reset(offset: state.offset, pass: state.pass, at: ProcessInfo.processInfo.systemUptime)
         saveState()
 
@@ -191,6 +262,84 @@ final class RecoveryWorker {
             source.resume()
         }
         dispatchMain()
+    }
+
+    func runTransfer(_ id: UUID) throws {
+        try dropPrivileges()
+        guard config.isCatalog else { throw RecoveryError("此工作沒有候選索引。") }
+        let requestURL = RecoveryCatalog.requestURL(id, in: config)
+        try acquireJobLock()
+        var requestInfo = stat()
+        guard lstat(requestURL.path, &requestInfo) == 0, requestInfo.st_mode & S_IFMT == S_IFREG,
+              requestInfo.st_uid == getuid(), requestInfo.st_size <= 64 * 1024 * 1024 else {
+            throw RecoveryError("選取的恢復項目不符。")
+        }
+        let request = try JobFiles.read(CatalogTransfer.self, from: requestURL)
+        var report = CatalogReceipt(destination: request.destination)
+        var preview: Data?
+        do {
+            let items = try RecoveryCatalog.read(config, selected: request.candidates)
+            guard items.count == request.candidates.count, !items.isEmpty,
+                  !request.isPreview || items.count == 1 else { throw RecoveryError("選取的恢復項目已變更。") }
+            let checkedSource = try resolveSource()
+            let destination = request.destination?.resolvingSymlinksInPath().standardizedFileURL
+            let storage = destination ?? config.jobURL
+            if let destination {
+                try DiskInventory.validateDestination(destination, source: checkedSource,
+                    requiredBytes: RecoveryCatalog.totalBytes(items), largestFileBytes: items.map(\.size).max())
+            }
+            var plan = try ScanStorage.plan(source: checkedSource, destination: storage)
+            for device in try DiskInventory.physicalDevices(for: config.jobURL) where plan.modes["store-" + device] == nil {
+                plan.modes["store-" + device] = LOCK_SH
+            }
+            try ScanStorage.prepare(plan, owner: config.ownerUID)
+            storageLease = try ScanStorage(plan, owner: config.ownerUID)
+            let directory = destination.map { open($0.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) } ?? -1
+            defer { if directory >= 0 { close(directory) } }
+            if let destination {
+                var expected = stat(), opened = stat()
+                guard directory >= 0, fstat(directory, &opened) == 0, lstat(destination.path, &expected) == 0,
+                      opened.st_dev == expected.st_dev && opened.st_ino == expected.st_ino,
+                      try DiskInventory.mountedPhysicalDevices(containing: destination) == plan.output else {
+                    throw RecoveryError("儲存磁碟的身分已改變，請重新選擇。")
+                }
+            }
+            try openSource(allowMounted: true)
+            guard let sourceHandle else { throw RecoveryError("無法以唯讀方式開啟來源。") }
+            let reader = CatalogReader(descriptor: sourceHandle.fileDescriptor, sourceSize: checkedSource.size,
+                                       sectorSize: Int64(sourceDisk?.blockSize ?? 1))
+            if request.isPreview { preview = try makePreview(items[0], with: reader) }
+            else {
+                for item in items {
+                    if let sourceDisk { try DiskAttachment(sourceDisk).check(sourceHandle) }
+                    try RecoveryCatalog.restore(item, from: reader, into: directory)
+                    report.recovered.insert(item.id)
+                }
+            }
+        } catch { report.error = error.localizedDescription }
+        try? sourceHandle?.close()
+        sourceHandle = nil
+        remountReadOnly()
+        report.remount = state.remountMessage.isEmpty ? nil : state.remountMessage
+        try JobFiles.write(report, to: RecoveryCatalog.receiptURL(id, in: config))
+        if let preview { try FileHandle.standardOutput.write(contentsOf: preview) }
+    }
+
+    private func makePreview(_ item: RecoveryCandidate, with reader: CatalogReader) throws -> Data {
+        guard item.canPreview else { throw RecoveryError("此候選檔案需要恢復後才能完整預覽。") }
+        try reader.verifySample(item)
+        let data = try reader.read(item, offset: 0, count: Int(item.size))
+        let options = [kCGImageSourceThumbnailMaxPixelSize: 1600, kCGImageSourceCreateThumbnailWithTransform: true,
+                       kCGImageSourceCreateThumbnailFromImageAlways: true] as CFDictionary
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options),
+              let output = CFDataCreateMutable(nil, 0),
+              let writer = CGImageDestinationCreateWithData(output, "public.jpeg" as CFString, 1, nil) else {
+            throw RecoveryError("無法預覽這個候選檔案。")
+        }
+        CGImageDestinationAddImage(writer, image, nil)
+        guard CGImageDestinationFinalize(writer) else { throw RecoveryError("無法預覽這個候選檔案。") }
+        return output as Data
     }
 
     func validateSession() throws {
@@ -239,6 +388,8 @@ final class RecoveryWorker {
         } else if kind == "read_error" {
             state.readErrors += 1
             requestStop("來源硬碟出現讀取錯誤，已停止以避免持續重試。已找回的檔案會保留；建議先用專業工具製作容錯映像。")
+        } else if kind == "catalog_error" {
+            requestStop("無法寫入候選索引，已停止掃描。")
         } else if kind == "result" {
             receivedResult = true
             resultOK = event["ok"] as? Bool == true
@@ -264,8 +415,7 @@ final class RecoveryWorker {
     func tick() {
         if state.phase == .scanning { state.bytesPerSecond = speedMeter.value(at: ProcessInfo.processInfo.systemUptime) }
         if stopSent && !signalDelivered { signalDelivered = kill(engine.processIdentifier, SIGINT) == 0 }
-        let control = config.jobURL.appendingPathComponent("暫停請求")
-        if FileManager.default.fileExists(atPath: control.path) { requestStop(nil) }
+        if pauseRequested { requestStop(nil) }
         if !stopSent {
             do {
                 if try DiskInventory.availableBytes(at: config.jobURL) < 536_870_912 {
@@ -306,11 +456,12 @@ final class RecoveryWorker {
             state.message = reason
         } else if stopSent {
             state.phase = config.canResume ? .paused : .interrupted
-            state.message = config.canResume ? "進度已儲存，隨時可繼續掃描。已找回的檔案可直接開啟。" : "掃描已中斷。已找回的檔案仍在結果資料夾。"
+            if config.isCatalog { state.message = config.canResume ? "進度已儲存。可查看已找到的候選檔案。" : "掃描已中斷。" }
+            else { state.message = config.canResume ? "進度已儲存，隨時可繼續掃描。已找回的檔案可直接開啟。" : "掃描已中斷。已找回的檔案仍在結果資料夾。" }
         } else if engine.terminationStatus == 0 && receivedResult && resultOK {
             state.phase = .completed
             state.offset = state.total
-            state.message = "搜尋完成。以下是恢復候選檔案，請開啟確認內容是否完整。"
+            state.message = config.isCatalog ? "搜尋完成。請勾選要恢復的檔案。" : "搜尋完成。以下是恢復候選檔案，請開啟確認內容是否完整。"
         } else {
             state.phase = .failed
             if recentOutput.contains("Operation not permitted") || recentOutput.contains("Permission denied") {
@@ -361,6 +512,13 @@ enum WorkerMain {
             try JobFiles.validateForWorker(config, configURL: url)
             let attachmentID = args.firstIndex(of: "--disk-attachment").flatMap { index in
                 args.indices.contains(index + 1) ? UInt64(args[index + 1]) : nil
+            }
+            if let index = args.firstIndex(of: "--transfer") {
+                guard args.indices.contains(index + 1), let token = UUID(uuidString: args[index + 1]) else {
+                    throw RecoveryError("恢復請求無效。")
+                }
+                try RecoveryWorker(config: config, resume: false, attachmentID: attachmentID).runTransfer(token)
+                return
             }
             worker = try RecoveryWorker(config: config, resume: args.contains("--resume"), attachmentID: attachmentID)
             try worker!.run()

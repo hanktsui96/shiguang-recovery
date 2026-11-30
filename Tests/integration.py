@@ -10,7 +10,7 @@ import subprocess
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-APP = ROOT / "artifacts/拾光恢復.app"
+APP = Path(os.environ.get("SHIGUANG_BUILD_APP_PATH", ROOT / "artifacts/拾光恢復.app"))
 WORKER = APP / "Contents/MacOS/RecoveryWorker"
 CORE = ROOT / "build/CoreChecks"
 RUN = ROOT / "build" / ("Integration Tests " + str(time.time_ns()))
@@ -160,17 +160,18 @@ late_videos = list(config.parent.glob("recup_dir.*/*.mp4"))
 assert len(late_videos) >= 2, late_videos
 print("PASS: resume to completion, recovered media before and after checkpoint, late video found", flush=True)
 
-# Wrong identity is rejected before a new scan.lock or source.raw is created.
-invalid = RUN / "invalid work"
-invalid.mkdir(mode=0o700)
-manifest = json.loads(config.read_text())
-manifest["jobPath"] = str(invalid)
-manifest["source"]["imageSize"] += 512
-bad = invalid / "工作設定.json"
-bad.write_text(json.dumps(manifest, ensure_ascii=False))
+# Change the image after creating a valid job so the worker reaches the
+# source-identity check even when Foundation canonicalizes the job path.
+changed_image = RUN / "changed source.img"
+shutil.copyfile(FIXTURES / "fixture.img", changed_image)
+bad = prepare(changed_image)
+saved_state = (bad.parent / "掃描狀態.json").read_bytes()
+with changed_image.open("ab") as stream:
+    stream.write(bytes(512))
 code, _, err = wait_for(execute(bad))
 assert code != 0 and "已被替換或大小有變" in err, err
-assert not (invalid / "scan.lock").exists() and not (invalid / "source.raw").exists()
+assert (bad.parent / "掃描狀態.json").read_bytes() == saved_state
+assert not (bad.parent / "source.raw").exists() and not list(bad.parent.glob("recup_dir.*"))
 print("PASS: replaced source identity rejected before worker writes", flush=True)
 
 report = {"status": "passed", "run": str(RUN), "checks": ["exact_media_hashes", "unicode_spaced_paths", "source_unchanged", "duplicate_job_lock", "pause", "resume", "late_media", "changed_source_rejected"]}

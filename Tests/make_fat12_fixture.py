@@ -1,4 +1,4 @@
-"""Build the small FAT12 disk used in the playable opening from fictional photos."""
+"""Build a read-only scan fixture with two live JPEGs and one deleted JPEG."""
 import struct
 import sys
 from pathlib import Path

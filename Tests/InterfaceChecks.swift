@@ -1,7 +1,7 @@
 import Foundation
 @main enum InterfaceChecks {
     @MainActor static func checkBrowser(_ defaults: UserDefaults) async throws {
-        let model = AppModel(openingDefaults: defaults, emptyWorkspace: true)
+        let model = AppModel(preferences: defaults, emptyWorkspace: true)
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let source = RecoverySource(imagePath: "/demo/album.img", imageSize: 4096)
         let job = RecoveryConfig(id: UUID().uuidString, createdAt: Date(), ownerUID: getuid(), source: source, jobPath: folder.path, photos: true, videos: true, keepBroken: false)
@@ -51,8 +51,15 @@ import Foundation
         precondition(model.previewItem == items[0] && model.browser?.hasNext == false); model.closePreview()
         model.openMedia(items.last!); model.movePreview(by: -1)
         precondition(model.previewItem == items.last && model.browser?.hasPrevious == false); model.closePreview()
+        let mounted = [items[121], items[10], items[119]]
+        let sourceWindow = model.openMedia(items[10], from: mounted)!
+        model.movePreview(by: -1, in: sourceWindow)
+        precondition(sourceWindow.cursor.current == items[121])
+        model.movePreview(by: 1, in: sourceWindow); model.movePreview(by: 1, in: sourceWindow)
+        precondition(sourceWindow.cursor.current == items[119] && !sourceWindow.cursor.hasNext)
+        model.closePreview(sourceWindow)
         model.toggleFavorite(items[119])
-        let other = AppModel(openingDefaults: defaults, emptyWorkspace: true)
+        let other = AppModel(preferences: defaults, emptyWorkspace: true)
         other.job = job
         precondition(other.favorites == [items[119].id])
         model.toggleFavorite(items[0]); other.toggleFavorite(items[121])
@@ -87,7 +94,7 @@ import Foundation
         model.toggleFavorite(indexed[0]); other.job = diskJob
         precondition(other.favorites.contains(indexed[0].id), "A different spelling of the backing path must not lose stars")
         try JobFiles.write(diskJob, to: diskJob.configURL)
-        let reopened = AppModel(openingDefaults: defaults, emptyWorkspace: true)
+        let reopened = AppModel(preferences: defaults, emptyWorkspace: true)
         try reopened.openExistingJob(at: diskJob.jobURL)
         precondition(reopened.section == .results && reopened.job?.id == diskJob.id && reopened.previewItem == nil)
         reopened.index = MediaIndex(items: indexed, bytes: indexed[0].size)
@@ -120,7 +127,7 @@ import Foundation
         let table = try JSONDecoder().decode(I18n.Table.self, from: Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1])))
         let guideURL = URL(fileURLWithPath: CommandLine.arguments[1]).deletingLastPathComponent().appendingPathComponent("manual.json")
         let guide = try JSONDecoder().decode(I18n.Table.self, from: Data(contentsOf: guideURL))
-        precondition(Set(guide.keys) == Set(["scan", "comparison", "dates", "browser", "playback", "windows", "vision", "opening"]))
+        precondition(Set(guide.keys) == Set(["scan", "comparison", "dates", "browser", "duplicates", "playback", "windows", "vision"]))
         for language in InterfaceLanguage.allCases {
             let source = language == .simplified ? "zh-Hant" : language == .cantoneseSimplified ? "yue-Hant" : language.rawValue
             for (topic, translations) in guide {
@@ -128,7 +135,9 @@ import Foundation
             }
             precondition(I18n.text("vision", language: language, table: guide).contains("11434"))
             precondition(I18n.text("dates", language: language, table: guide).contains("2020"))
-            for key in ["feature_manual", "manual_find", "manual_no_results"] { precondition(table[key]?[source]?.isEmpty == false) }
+            for key in ["feature_manual", "manual_find", "manual_no_results", "title", "start_menu"] {
+                precondition(table[key]?[source]?.isEmpty == false)
+            }
         }
         let keys = ["start", "pause", "resume", "compare", "existing", "unmatched", "pending", "read_only", "scan", "files", "history", "scan_speed", "tip_scan_speed", "close", "preview_unavailable", "preview_excerpt", "preview_changed", "preview_needs_ffmpeg", "disk_access_help", "favorite_add", "favorite_remove", "favorites_only", "previous_media", "next_media", "file_info", "capture_date", "modified_date", "copy_file", "drag_to_copy", "local_vision", "analyze_media", "vision_offline", "vision_no_model", "vision_failed", "play_pause", "play_position", "play_speed", "sound_volume", "mute_sound", "settings", "autoplay_on_open", "preview_window_size", "window_size_standard", "window_size_large", "recenter_preview", "open_new_window", "new_gallery_window", "tile_previews", "cancel"]
         for language in InterfaceLanguage.allCases {
@@ -139,20 +148,23 @@ import Foundation
         }
         precondition(InterfaceLanguage.allCases.count == 30)
         precondition(Array(InterfaceLanguage.allCases.prefix(4)).map(\.name) == ["繁體中文", "繁體粵語中文", "简体中文", "简体粤语中文"])
-        let suite = "opening-check-" + UUID().uuidString
+        let suite = "workspace-check-" + UUID().uuidString
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
-        let model = AppModel(openingDefaults: defaults)
-        precondition(model.showingOpening && !model.workspaceLoaded && model.disks.isEmpty && model.job == nil)
-        model.leaveOpening()
-        precondition(!model.showingOpening && model.workspaceLoaded)
-        precondition(!AppModel(openingDefaults: defaults).showingOpening)
+        let model = AppModel(preferences: defaults)
         let workspace = RecoveryWorkspace(model: model)
+        precondition(workspace.current === model && model.section == .scan && !model.disks.isEmpty)
+        // An upgrade must open the same workspace regardless of the old tutorial preference.
+        for completed in [false, true] {
+            defaults.set(completed, forKey: "didFinishSummerOpening")
+            precondition(AppModel(preferences: defaults).section == .scan)
+        }
         let first = model.disks[0]
         var second = first
         second.device = "demo-b"; second.partitionUUIDs = ["SECOND"]
         workspace.updateDisks([first, second])
         model.chooseDisk(first)
+        precondition(workspace.current.section == .scan)
         model.state = RecoveryState(phase: .scanning, message: "fixture", offset: 2048)
         model.search = "old"
         model.chooseDisk(second)
@@ -161,7 +173,9 @@ import Foundation
         other.state = RecoveryState(phase: .paused, message: "fixture", offset: 512)
         other.chooseDisk(first)
         precondition(workspace.current === model && model.busy && model.state?.offset == 2048 && model.search == "old")
-        model.replayOpening(); model.leaveOpening()
+        model.section = .history
+        precondition(workspace.current === model && model.search == "old" && model.busy)
+        model.section = .results
         precondition(model.state?.offset == 2048 && other.state?.phase == .paused)
         model.state = nil; model.search = ""
         precondition(model.demoMode, "Run with --demo to isolate from real recovery jobs")
@@ -179,6 +193,11 @@ import Foundation
         precondition(model.filteredItems.map(\.id) == [items[1],items[2],items[3]].map(\.id), "Only confirmed exact matches may be hidden")
         await model.waitForResults()
         precondition(model.comparisonCounts.existing == 1 && model.comparisonCounts.pending == 2)
+        model.openMedia(items[3])
+        model.section = .history
+        precondition(model.previewItem?.id == items[3].id)
+        model.closePreview()
+        model.section = .results
         model.existingFilter = .pending
         await model.waitForResults()
         precondition(model.filteredItems.count == 2, "Errors and unknown files remain visible")

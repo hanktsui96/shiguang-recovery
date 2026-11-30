@@ -30,6 +30,7 @@ struct VideoSurface: NSViewRepresentable {
 struct VideoPlaybackBar: View {
     let player: AVPlayer
     let language: InterfaceLanguage
+    var sourceOffset = 0
     @StateObject private var scrub = PlaybackScrub()
 
     private func t(_ key: String) -> String { I18n.text(key, language: language) }
@@ -61,7 +62,7 @@ struct VideoPlaybackBar: View {
                     Image(systemName: player.timeControlStatus == .paused ? "play.fill" : "pause.fill").frame(width: 18)
                 }.buttonStyle(XPButtonStyle()).keyboardShortcut(.space, modifiers: [])
                     .help(t("play_pause")).accessibilityLabel(t("play_pause")).accessibilityIdentifier("video-play")
-                Text(stamp(elapsed)).monospacedDigit()
+                Text(stamp(elapsed + Double(sourceOffset))).monospacedDigit()
                 Slider(value: Binding(get: { min(limit, elapsed) }, set: { value in
                     scrub.position = value
                     if !scrub.editing { seek(value) }
@@ -70,7 +71,7 @@ struct VideoPlaybackBar: View {
                     else if scrub.editing { seek(scrub.position) }
                     scrub.editing = active
                 }).disabled(!seekable).accessibilityLabel(t("play_position")).accessibilityIdentifier("video-seek")
-                Text(stamp(end)).monospacedDigit()
+                Text(stamp(end + Double(sourceOffset))).monospacedDigit()
                 Button { player.isMuted.toggle() } label: {
                     Image(systemName: player.isMuted || player.volume == 0 ? "speaker.slash.fill" : "speaker.wave.2.fill").frame(width: 19)
                 }.buttonStyle(.plain).help(t("mute_sound")).accessibilityLabel(t("mute_sound"))

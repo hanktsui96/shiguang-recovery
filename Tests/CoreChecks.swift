@@ -3,9 +3,10 @@ import Darwin
 @main enum Checks {
     static func main() throws {
         let args = CommandLine.arguments
-        if args.count == 4 && args[1] == "prepare" {
+        if args.count == 4 && ["prepare", "prepare-catalog"].contains(args[1]) {
             let source = try RecoverySource.image(URL(fileURLWithPath: args[2]))
-            let config = try JobFiles.prepare(source: source, destination: URL(fileURLWithPath: args[3]), photos: true, videos: true, keepBroken: false)
+            let config = try JobFiles.prepare(source: source, destination: URL(fileURLWithPath: args[3]), photos: true, videos: true,
+                                              keepBroken: false, catalog: args[1] == "prepare-catalog")
             print(config.configURL.path); return
         }
         if args.count == 3 && args[1] == "index" {

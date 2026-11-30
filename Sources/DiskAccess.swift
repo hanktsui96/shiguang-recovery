@@ -74,6 +74,15 @@ struct DiskAccessChannel {
         guard byte == Packet.granted.rawValue, let handle else { throw RecoveryError("未取得來源硬碟的唯讀存取權。") }
         return handle
     }
+
+    // End the worker's authorization channel while keeping stdin open for subprocesses.
+    static func releaseStandardInput() throws {
+        // Foundation's FileHandle.nullDevice does not vend an OS file descriptor.
+        let null = Darwin.open("/dev/null", O_RDONLY | O_CLOEXEC)
+        guard null >= 0 else { throw currentPOSIXError() }
+        defer { Darwin.close(null) }
+        guard dup2(null, STDIN_FILENO) >= 0 else { throw currentPOSIXError() }
+    }
 }
 
 protocol DiskReader: AnyObject {
@@ -205,6 +214,18 @@ final class DiskAccessSessions: @unchecked Sendable {
             lock.unlock()
         }
         return fresh
+    }
+
+    func previewHandle(for attachment: DiskAttachment, authorize: Bool) throws -> FileHandle {
+        let known = entry(for: attachment)
+        if let known, (try? attachment.check(known.handle)) != nil { return known.handle }
+        if authorize { return try handle(for: attachment, reader: known?.reader ?? SystemDiskReader()) }
+        try attachment.check()
+        let fd = Darwin.open(attachment.rawPath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else { throw currentPOSIXError() }
+        let direct = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        try attachment.check(direct)
+        return direct
     }
 
     // The worker owns the physical source lock throughout this exchange. It

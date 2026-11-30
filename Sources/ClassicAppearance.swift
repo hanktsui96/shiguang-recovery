@@ -141,12 +141,13 @@ extension View {
 
 struct ClassicPhotoViewport: View {
     let image: NSImage
-    let item: RecoveredMedia
+    let item: RecoveredMedia?
     let step: Int
     let originalLongSide: Int?
     let dragHelp: String
     let scaleChanged: (Int) -> Void
     @Environment(\.displayScale) private var displayScale
+    @PhotoViewState private var pan = CGSize.zero
 
     var body: some View {
         GeometryReader { area in
@@ -156,15 +157,33 @@ struct ClassicPhotoViewport: View {
             let width = max(1, source.width * factor), height = max(1, source.height * factor)
             let original = CGFloat(originalLongSide ?? Int(max(source.width, source.height)))
             let percent = Int((100 * max(width, height) * displayScale / max(1, original)).rounded())
-            ScrollView([.horizontal, .vertical], showsIndicators: step > 0) {
+            let bounds = CGSize(width: max(0, (width - area.size.width) / 2), height: max(0, (height - area.size.height) / 2))
+            let canPan = bounds.width > 0.5 || bounds.height > 0.5
+            let position = clamped(pan, to: bounds)
+            ZStack {
                 Image(nsImage: image).resizable().frame(width: width, height: height)
-                    .overlay { MediaFileHandle(file: { item }, toolTip: dragHelp).accessibilityHidden(true) }
-                    .frame(width: max(area.size.width, width), height: max(area.size.height, height))
-            }.defaultScrollAnchor(.center)
+                    .overlay {
+                        if item != nil || canPan {
+                            MediaFileHandle(file: { item }, toolTip: dragHelp, onPan: canPan ? { delta in
+                                let current = clamped(pan, to: bounds)
+                                pan = clamped(CGSize(width: current.width + delta.width, height: current.height + delta.height), to: bounds)
+                            } : nil).accessibilityHidden(true)
+                        }
+                    }.offset(x: position.width, y: position.height)
+            }.frame(width: area.size.width, height: area.size.height).clipped()
+                .onChange(of: step) { _, value in if value <= 0 { pan = .zero } }
+                .onChange(of: item?.id) { _, _ in pan = .zero }
                 .onChange(of: percent, initial: true) { _, value in scaleChanged(value) }
         }
     }
+
+    private func clamped(_ offset: CGSize, to bounds: CGSize) -> CGSize {
+        CGSize(width: min(bounds.width, max(-bounds.width, offset.width)),
+               height: min(bounds.height, max(-bounds.height, offset.height)))
+    }
 }
+
+private typealias PhotoViewState<Value> = SwiftUI.State<Value>
 
 // Menu tracking and keyboard navigation remain native. The visible face uses the same palette as the toolbar.
 struct ClassicMenu<Face: View, Items: View>: View {
@@ -172,11 +191,7 @@ struct ClassicMenu<Face: View, Items: View>: View {
     @ViewBuilder var face: () -> Face
     @ViewBuilder var items: () -> Items
     var body: some View {
-        face().accessibilityHidden(true).overlay {
-            Menu { items() } label: {
-                Text(title).frame(maxWidth: .infinity, maxHeight: .infinity)
-            }.menuStyle(.borderlessButton).menuIndicator(.hidden).frame(maxWidth: .infinity, maxHeight: .infinity)
-                .opacity(0.02).accessibilityLabel(title)
-        }
+        Menu { items() } label: { face().contentShape(Rectangle()) }
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).accessibilityLabel(title)
     }
 }

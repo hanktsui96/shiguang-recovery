@@ -129,6 +129,11 @@ import UniformTypeIdentifiers
         let deadline = ContinuousClock.now.advanced(by: .seconds(6))
         while item.status == .unknown && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(50)) }
         guard item.status == .readyToPlay else { throw RecoveryError("Preview player did not become ready") }
+        if let start = video.initialTime, start > .zero {
+            guard await player.seek(to: start, toleranceBefore: .zero, toleranceAfter: .zero) else {
+                throw RecoveryError("Could not seek to the selected starting frame")
+            }
+        }
         let start = player.currentTime().seconds
         player.play()
         while ContinuousClock.now < deadline {
@@ -149,7 +154,13 @@ import UniformTypeIdentifiers
     }
 
     static func checkLegacy(_ folder: URL) async throws {
-        struct Sample: Decodable { let filename: String; let seconds: Double; let audio: Bool }
+        struct Sample: Decodable {
+            let filename: String
+            let seconds: Double
+            let audio: Bool
+            let firstVisible: Double?
+            let excerptAt: Int?
+        }
         let samples = try JSONDecoder().decode([Sample].self, from: Data(contentsOf: folder.appendingPathComponent("samples.json")))
         let index = MediaIndex.read(folder)
         precondition(Set(index.items.map(\.name)) == Set(samples.map(\.filename)))
@@ -164,7 +175,16 @@ import UniformTypeIdentifiers
             fflush(stdout)
             defer { withExtendedLifetime(video) {} }
             let duration = try await video.asset.load(.duration).seconds
-            guard video.proxy?.isExcerpt != true, abs(duration - sample.seconds) < 0.7 else { throw RecoveryError("Incomplete playback: " + item.name + " " + String(duration)) }
+            let expectedDuration = sample.excerptAt == nil ? sample.seconds : Double(TransportPreview.clipSeconds)
+            guard video.proxy?.excerptStart == sample.excerptAt, abs(duration - expectedDuration) < 0.7 else {
+                throw RecoveryError("Incomplete playback: " + item.name + " " + String(duration))
+            }
+            if let expected = sample.firstVisible {
+                let offset = Double(video.proxy?.excerptStart ?? 0)
+                guard let time = video.initialTime?.seconds, abs(time + offset - expected) < 0.6 else {
+                    throw RecoveryError("Preview did not find the first visible frames in " + item.name)
+                }
+            }
             let audio = try await video.asset.loadTracks(withMediaType: .audio)
             guard !sample.audio || !audio.isEmpty else { throw RecoveryError("Missing audio: " + item.name) }
             try await checkTracks(video.asset)

@@ -3,8 +3,15 @@ import AppKit
 import SwiftUI
 
 enum XPFileChoice: String {
-    case image, destination, job
-    var titleKey: String { self == .job ? "open_job" : rawValue }
+    case image, job, recover, scanRecords
+    var titleKey: String {
+        switch self {
+        case .job: return "open_job"
+        case .recover: return "recover_to"
+        case .scanRecords: return "scan_records_location"
+        case .image: return rawValue
+        }
+    }
     var directoriesOnly: Bool { self != .image }
 
     @MainActor func startFolder(_ model: AppModel) -> URL {
@@ -12,8 +19,16 @@ enum XPFileChoice: String {
         case .image:
             if let path = model.imageSource?.imagePath { return URL(fileURLWithPath: path).deletingLastPathComponent() }
             return FileManager.default.homeDirectoryForCurrentUser
-        case .job: return model.job?.jobURL.deletingLastPathComponent() ?? model.destination
-        case .destination: return model.destination
+        case .job:
+            if let job = model.job { return job.jobURL.deletingLastPathComponent() }
+            if let folder = model.recordDestination {
+                let records = folder.appendingPathComponent(JobFiles.scanRecordsFolder, isDirectory: true)
+                if FileManager.default.fileExists(atPath: records.path) { return records }
+            }
+            fallthrough
+        case .recover, .scanRecords:
+            let folder = self == .scanRecords ? model.recordDestination ?? model.destination : model.destination
+            return FileManager.default.fileExists(atPath: folder.path) ? folder : FileManager.default.homeDirectoryForCurrentUser
         }
     }
 }
@@ -25,6 +40,7 @@ private struct PickerEntry: Identifiable {
 }
 
 @MainActor private final class PickerLocation: ObservableObject {
+    @Published private(set) var places = PickerLocation.mountedPlaces()
     @Published var folder: URL
     @Published var address: String
     @Published var selection: URL?
@@ -43,6 +59,23 @@ private struct PickerEntry: Identifiable {
         let next = url.standardizedFileURL
         address = next.path
         if next != folder { loading = true; entries = []; error = nil; folder = next }
+    }
+    private static func mountedPlaces() -> [URL] {
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser.standardizedFileURL
+        let volumes = fm.mountedVolumeURLs(includingResourceValuesForKeys: nil, options: [.skipHiddenVolumes]) ?? []
+        return [home] + volumes.map(\.standardizedFileURL).filter { $0 != home }
+            .sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+    }
+    func refreshPlaces() -> Bool {
+        let current = Self.mountedPlaces()
+        guard places != current else { return false }
+        let removed = Set(places.dropFirst()).subtracting(current)
+        places = current
+        if removed.contains(where: { folder.path == $0.path || folder.path.hasPrefix($0.path + "/") }) {
+            visit(FileManager.default.homeDirectoryForCurrentUser)
+        }
+        return true
     }
     func list(directoriesOnly: Bool) async {
         let current = folder, hidden = showHidden
@@ -75,10 +108,12 @@ struct XPFilePicker: View {
     @ObservedObject var model: AppModel
     let id: String
     @StateObject private var location: PickerLocation
-    private let places: [URL]
+    private let selectionAtOpen: Set<String>
+    private let recoveryJobID: String?
 
     @MainActor static func open(_ kind: XPFileChoice, model: AppModel) {
-        guard (kind != .destination || !model.busy) && (kind != .job || !model.demoMode) else { return }
+        guard kind != .job || !model.demoMode else { return }
+        if kind == .recover && (model.busy || model.candidateSelection.isEmpty || model.job?.isCatalog != true) { return }
         let id = "xp-picker-" + kind.rawValue + "-" + String(describing: ObjectIdentifier(model))
         XPUtilityWindow.open(id, model: model, titleKey: kind.titleKey, icon: kind == .image ? "opticaldisc" : "folder",
                              size: NSSize(width: 720, height: 470), minimum: NSSize(width: 480, height: 310)) {
@@ -87,10 +122,9 @@ struct XPFilePicker: View {
     }
     private init(kind: XPFileChoice, model: AppModel, id: String) {
         self.kind = kind; self.model = model; self.id = id
+        selectionAtOpen = kind == .recover ? model.candidateSelection : []
+        recoveryJobID = kind == .recover ? model.job?.id : nil
         _location = StateObject(wrappedValue: PickerLocation(start: kind.startFolder(model)))
-        let fm = FileManager.default
-        let volumes = fm.mountedVolumeURLs(includingResourceValuesForKeys: nil, options: [.skipHiddenVolumes]) ?? []
-        places = [fm.homeDirectoryForCurrentUser] + volumes
     }
     private var candidate: URL {
         if location.address != location.folder.path {
@@ -107,8 +141,9 @@ struct XPFilePicker: View {
             guard directory.boolValue == kind.directoriesOnly else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(ENOTDIR), userInfo: [NSFilePathErrorKey: url.path]) }
             switch kind {
             case .image: try model.chooseImage(at: url)
-            case .destination: model.chooseDestination(at: url)
             case .job: try model.openExistingJob(at: url)
+            case .recover: try model.restoreCandidates(selectionAtOpen, from: recoveryJobID ?? "", to: url)
+            case .scanRecords: try model.chooseRecordDestination(url)
             }
             XPUtilityWindow.close(id)
         } catch { location.error = error.localizedDescription }
@@ -126,7 +161,7 @@ struct XPFilePicker: View {
         panel.directoryURL = location.folder
         panel.canChooseDirectories = kind.directoriesOnly
         panel.canChooseFiles = !kind.directoriesOnly
-        panel.canCreateDirectories = false
+        panel.canCreateDirectories = kind == .recover || kind == .scanRecords
         panel.allowsMultipleSelection = false
         panel.beginSheetModal(for: window) { result in
             if result == .OK, let url = panel.url { choose(url) }
@@ -147,11 +182,11 @@ struct XPFilePicker: View {
             HStack(spacing: 1) {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 4) {
-                        ForEach(places, id: \.self) { place in
+                        ForEach(location.places, id: \.self) { place in
                             Button { location.visit(place) } label: {
-                                Label(place.path == "/" ? "/" : place.lastPathComponent, systemImage: place == places.first ? "house.fill" : "externaldrive.fill")
+                                Label(place.path == "/" ? "/" : place.lastPathComponent, systemImage: place == location.places.first ? "house.fill" : "externaldrive.fill")
                                     .lineLimit(1).frame(maxWidth: .infinity, alignment: .leading).padding(5)
-                            }.buttonStyle(.plain).help(place.path)
+                            }.buttonStyle(.plain).help(place.path).accessibilityIdentifier("picker-place-" + place.path)
                         }
                     }
                 }.padding(5).frame(width: 140).background(xpCream)
@@ -175,7 +210,7 @@ struct XPFilePicker: View {
                 Button("Finder…", action: systemPicker).help(model.t("choose"))
                 Spacer()
                 Button(model.t("cancel")) { XPUtilityWindow.close(id) }.keyboardShortcut(.cancelAction)
-                Button(model.t("ok")) { choose(candidate) }
+                Button(model.t(kind == .recover ? "recover_selected" : "ok")) { choose(candidate) }
                     .disabled(location.address == location.folder.path && !kind.directoriesOnly && location.selection == nil)
                     .keyboardShortcut(.defaultAction).accessibilityIdentifier("picker-confirm")
             }.buttonStyle(XPButtonStyle())
@@ -183,6 +218,11 @@ struct XPFilePicker: View {
         .padding(12).background(xpCream)
         .background {
             Button("") { location.showHidden.toggle() }.keyboardShortcut(".", modifiers: [.command, .shift]).hidden()
+        }
+        .onReceive(DiskMonitor.shared.changes) {
+            if location.refreshPlaces(), location.folder.path == "/Volumes" {
+                Task { await location.list(directoriesOnly: kind.directoriesOnly) }
+            }
         }
         .task(id: "\(location.folder.absoluteString) \(location.showHidden)") { await location.list(directoriesOnly: kind.directoriesOnly) }
     }
