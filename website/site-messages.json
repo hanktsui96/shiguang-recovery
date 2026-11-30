@@ -279,9 +279,9 @@
     "en": "Download the local macOS recovery app."
   },
   "package_tip": {
-    "zh-Hant": "1.4.2 · Apple Silicon · macOS 14 或更新版本。使用臨時簽章，尚未經 Apple 公證。",
-    "yue-Hant": "1.4.2 · Apple Silicon · macOS 14 或更新版本。使用臨時簽章，尚未經 Apple 公證。",
-    "en": "Version 1.4.2 · Apple Silicon · macOS 14 or later. Ad-hoc signed; not notarized."
+    "zh-Hant": "1.8.2 · Apple Silicon · macOS 14 或更新版本。使用臨時簽章，尚未經 Apple 公證。",
+    "yue-Hant": "1.8.2 · Apple Silicon · macOS 14 或更新版本。使用臨時簽章，尚未經 Apple 公證。",
+    "en": "Version 1.8.2 · Apple Silicon · macOS 14 or later. Ad-hoc signed; not notarized."
   },
   "requirements_tip": {
     "zh-Hant": "macOS 14+、Apple Silicon。現有檔案比對需 Apple 命令列工具 Python 3；結果須另存實體磁碟。FFmpeg、Ollama 與視覺模型為選用依賴，未隨程式分發。較大或難解碼影片可能只預覽開頭約 20 秒。",
@@ -299,9 +299,9 @@
     "en": "Illustrative demo using an AI-generated home image. These are not recovered user files. The website does not scan disks."
   },
   "local_tip": {
-    "zh-Hant": "恢復與比對在本機進行。選用 Ollama 標籤只在按「分析畫面」後，把縮圖或最多三幀影片畫面送給本機視覺模型；沒有內建雲端 AI。",
-    "yue-Hant": "恢復同比對喺本機進行。選用 Ollama 標籤要按「分析畫面」，先會將縮圖或最多三幀影片畫面送俾本機視覺模型；冇內建雲端 AI。",
-    "en": "Recovery and comparison run locally. Optional Ollama labels send a thumbnail or up to three video frames to a local vision model only after Analyze. No built-in cloud AI."
+    "zh-Hant": "掃描與索引在本機進行。選用 Ollama 標籤需手動分析；本機模型聊天會將問題傳給本機服務。",
+    "yue-Hant": "掃描同索引喺本機進行。選用 Ollama 標籤要手動分析；本機模型聊天會將問題交俾本機服務。",
+    "en": "Scanning and indexing stay local. Optional Ollama labels require manual analysis; local model chat sends your question to the local service."
   },
   "destination_tip": {
     "zh-Hant": "找回的檔案會寫入另一顆實體磁碟的指定位置。",
@@ -330,11 +330,11 @@
     "ja": "権限とデータの流れ"
   },
   "native_features": {
-    "zh-Hant": "像素 XP・離線手冊・快速看圖",
-    "yue-Hant": "像素 XP・離線手冊・快速看圖",
-    "zh-Hans": "像素 XP・离线手册・快速看图",
-    "yue-Hans": "像素 XP・离线手册・快速看图",
-    "en": "Pixel XP · Offline manual · Quick viewer",
-    "ja": "ピクセル XP・オフライン手引き・クイックビュー"
+    "zh-Hant": "唯讀索引・預覽・選擇恢復",
+    "yue-Hant": "唯讀索引・預覽・選擇恢復",
+    "zh-Hans": "只读索引・预览・选择恢复",
+    "yue-Hans": "只读索引・预览・选择恢复",
+    "en": "Read-only index · Preview · Select files",
+    "ja": "読み取り専用索引・プレビュー・選択復元"
   }
 }
